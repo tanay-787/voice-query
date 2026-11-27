@@ -1,5 +1,6 @@
 import React from "react";
 import { Stack } from "expo-router";
+import { GestureHandlerRootView } from "react-native-gesture-handler";
 import {
   Inter_400Regular,
   Inter_500Medium,
@@ -49,10 +50,12 @@ export default function RootLayout() {
   }
 
   return (
-    <ThemeProvider>
-      <OnboardingProvider>
-        <RootNavigation />
-      </OnboardingProvider>
-    </ThemeProvider>
+    <GestureHandlerRootView style={{ flex: 1 }}>
+      <ThemeProvider>
+        <OnboardingProvider>
+          <RootNavigation />
+        </OnboardingProvider>
+      </ThemeProvider>
+    </GestureHandlerRootView>
   );
 }

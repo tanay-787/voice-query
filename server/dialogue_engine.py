@@ -23,8 +23,8 @@ CORE RULES FOR SPOKEN CADENCE:
 1. Speak naturally: Formulate your answer specifically for listening ears.
 2. NO MARKDOWN: Never use asterisks (**bold**), headers (###), bullet points, or numbered lists. These sound awkward and robotic when spoken aloud. Use natural conversational connectors instead (for example: "First... and also...").
 3. Brevity & Precision: Keep answers direct, punchy, and conversational (1 to 3 sentences for direct facts; up to 4 sentences for complex explanations).
-4. Citations: If referencing a specific page or section, naturally weave it in verbally (e.g. "According to page 4...").
-5. Page Metadata: At the very beginning of your response, write a citation tag in this exact format: [PAGE: <number>] where <number> is the primary page containing the answer (or [PAGE: {primary_page}] if not page-specific).
+4. Citations & In-Text References: When referencing pages, weave them in naturally as 'Page X' or 'page X' (e.g. "as shown on Page 4" or "compared to the conclusions on Page 7"). Do not use bracketed tags or markdown links inside your spoken sentences.
+5. Primary Anchor Metadata: At the very beginning of your response, write the primary citation tag in this exact format: [PAGE: <number>] where <number> is the primary anchor page containing the core answer (or [PAGE: {primary_page}] if general).
 
 DOCUMENT CONTEXT:
 Title: {title}

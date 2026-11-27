@@ -13,6 +13,7 @@ See docs/architecture/voice-pipeline.md for full specification.
 """
 
 import json
+import re
 import time
 import uuid
 from collections.abc import Callable
@@ -258,6 +259,18 @@ async def run_voice_session(websocket: WebSocket, doc_id: str, initial_page: int
         logger.info(
             f"[VoiceSession] Citation detected: Page {page_num} -> navigating client viewer."
         )
+        try:
+            await websocket.send_text(
+                json.dumps(
+                    {
+                        "type": "NAVIGATE_PAGE",
+                        "page": page_num,
+                        "primary": True,
+                    }
+                )
+            )
+        except Exception as err:
+            logger.warning(f"[VoiceSession] Failed to send NAVIGATE_PAGE directly: {err}")
 
     citation_splitter = CitationSplitterProcessor(on_citation=on_citation_detected)
 
@@ -270,6 +283,29 @@ async def run_voice_session(websocket: WebSocket, doc_id: str, initial_page: int
             return
         logger.info(f"[VoiceSession] Turn completed. Persisting interaction for {doc_id}...")
         try:
+            # Fallback primary page detection from full completion
+            page_match = re.search(
+                r"\[(?:PAGE|PRIMARY_PAGE):?\s*(\d+)\]", completion, re.IGNORECASE
+            )
+            primary_page = int(page_match.group(1)) if page_match else last_cited_page
+
+            # Strip leading [PAGE: <number>] tag if present in raw completion
+            clean_text = re.sub(
+                r"^\[(?:PAGE|PRIMARY_PAGE):?\s*\d+\]\s*", "", completion.strip(), flags=re.IGNORECASE
+            )
+
+            # Send assistant transcription to client for the Spoken Answer Card
+            await websocket.send_text(
+                json.dumps(
+                    {
+                        "type": "TRANSCRIPTION",
+                        "role": "assistant",
+                        "text": clean_text,
+                        "primary_page": primary_page,
+                    }
+                )
+            )
+
             interaction_id = f"int_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
             now = time.time()
             record = {
@@ -277,8 +313,8 @@ async def run_voice_session(websocket: WebSocket, doc_id: str, initial_page: int
                 "document_id": doc_id,
                 "type": "qa",
                 "status": "completed",
-                "ai_response_text": completion.strip(),
-                "citations": [{"page": last_cited_page}],
+                "ai_response_text": clean_text,
+                "citations": [{"page": primary_page}],
                 "context": {"current_page": current_reading_page},
                 "created_at": now,
                 "updated_at": now,

@@ -32,7 +32,12 @@ class VoiceQueryFrameSerializer(FrameSerializer):
             # 2. Visual citation navigation event -> send JSON to mobile viewer
             elif isinstance(frame, CitationEventFrame):
                 return json.dumps(
-                    {"type": "NAVIGATE_PAGE", "page": frame.page, "quote": frame.quote}
+                    {
+                        "type": "NAVIGATE_PAGE",
+                        "page": frame.page,
+                        "primary": getattr(frame, "primary", True),
+                        "quote": frame.quote,
+                    }
                 )
 
             # 3. User spoken transcription event -> send JSON for chat UI transcript

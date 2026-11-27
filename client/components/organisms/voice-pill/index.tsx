@@ -1,16 +1,29 @@
 import React from "react";
-import { StyleSheet, View, Text, Pressable } from "react-native";
-import { Feather } from "@expo/vector-icons";
-import { useTheme } from "@/context/theme-context";
+import {
+  ActivityIndicator,
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
+} from "react-native";
+import * as Haptics from "expo-haptics";
+import Animated, { useReducedMotion } from "react-native-reanimated";
+import { AppSymbol } from "@/components/primitives/app-symbol";
+import { GlassSurface } from "@/components/primitives/glass-surface";
 import { RippleButton } from "@/components/primitives/ripple-button";
+import { useTheme } from "@/context/theme-context";
 import type { VoicePillProps } from "./types";
 
 export type { VoicePillProps };
 
+function triggerImpact() {
+  if (process.env.EXPO_OS === "ios") {
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+  }
+}
+
 export const VoicePill: React.FC<VoicePillProps> = ({
   status,
-  activePage = 1,
-  lastCitation,
   lastTranscript,
   isSpeaking = false,
   onToggle,
@@ -18,126 +31,186 @@ export const VoicePill: React.FC<VoicePillProps> = ({
   style,
 }) => {
   const { theme, isDark } = useTheme();
+  const reducedMotion = useReducedMotion();
+
+  const handleToggle = () => {
+    triggerImpact();
+    onToggle();
+  };
 
   return (
     <View style={[styles.wrapper, style]} pointerEvents="box-none">
-      {/* Citation or Transcription Toast Pill */}
-      {lastCitation ? (
-        <View
-          style={[
-            styles.citationBadge,
-            {
-              backgroundColor: isDark
-                ? "rgba(24, 24, 27, 0.95)"
-                : "rgba(255, 255, 255, 0.95)",
-              borderColor: theme.borderSubtle,
-            },
-          ]}
-        >
-          <Feather name="bookmark" size={12} color={theme.success} />
-          <Text style={[styles.citationText, { color: theme.textPrimary }]}>
-            AI cited Page {lastCitation.page}
-          </Text>
-        </View>
-      ) : lastTranscript ? (
-        <View
-          style={[
-            styles.citationBadge,
-            {
-              backgroundColor: isDark
-                ? "rgba(24, 24, 27, 0.95)"
-                : "rgba(255, 255, 255, 0.95)",
-              borderColor: theme.borderSubtle,
-            },
-          ]}
-        >
-          <Feather name="user" size={12} color={theme.textSecondary} />
-          <Text
-            numberOfLines={1}
-            style={[styles.citationText, { color: theme.textSecondary, maxWidth: 220 }]}
-          >
-            "{lastTranscript}"
-          </Text>
-        </View>
+      {/* User Transcription Toast Pill */}
+      {lastTranscript ? (
+        <GlassSurface borderRadius={18} blurIntensity={80} style={styles.toastSurface}>
+          <View style={styles.toastInner}>
+            <AppSymbol
+              name="person.fill"
+              fallback="user"
+              size={11}
+              color={theme.textPrimary}
+            />
+            <Text
+              numberOfLines={1}
+              style={[styles.toastText, { color: theme.textPrimary }]}
+            >
+              “{lastTranscript}”
+            </Text>
+          </View>
+        </GlassSurface>
       ) : null}
 
       {/* Main Interactive Voice Pill */}
       {status === "connected" ? (
-        <View
-          style={[
-            styles.connectedBar,
-            {
-              backgroundColor: isDark
-                ? "rgba(24, 24, 27, 0.92)"
-                : "rgba(255, 255, 255, 0.95)",
-              borderColor: isSpeaking ? theme.actionPrimary : theme.borderSubtle,
-            },
-          ]}
-        >
-          <View style={styles.statusDotRow}>
-            {isSpeaking ? (
-              <Feather name="volume-2" size={14} color={theme.actionPrimary} />
-            ) : (
-              <View style={[styles.pulseDot, { backgroundColor: theme.success }]} />
-            )}
-            <Text style={[styles.connectedLabel, { color: theme.textPrimary }]}>
-              {isSpeaking ? `Assistant Speaking` : `Listening • P.${activePage}`}
-            </Text>
+        <GlassSurface borderRadius={26} style={styles.connectedSurface}>
+          <View style={styles.connectedBar}>
+            {/* Live Voice State */}
+            <View style={styles.statusCluster}>
+              {isSpeaking ? (
+                <AppSymbol
+                  name="waveform"
+                  fallback="volume-2"
+                  size={15}
+                  color={theme.textPrimary}
+                  animationSpec={
+                    reducedMotion
+                      ? undefined
+                      : { effect: { type: "pulse" }, repeating: true }
+                  }
+                />
+              ) : (
+                <AppSymbol
+                  name="waveform.and.mic"
+                  fallback="mic"
+                  size={15}
+                  color={theme.textPrimary}
+                  animationSpec={
+                    reducedMotion
+                      ? undefined
+                      : { effect: { type: "pulse" }, repeating: true }
+                  }
+                />
+              )}
+              <Text
+                style={[styles.connectedLabel, { color: theme.textPrimary }]}
+                numberOfLines={1}
+              >
+                {isSpeaking ? "Speaking" : "Listening"}
+              </Text>
+            </View>
+
+            {/* Right Controls */}
+            <View style={styles.actionsCluster}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Stop voice session"
+                hitSlop={6}
+                onPress={handleToggle}
+                style={({ pressed }) => [
+                  styles.circleBtn,
+                  {
+                    backgroundColor: isDark
+                      ? "rgba(255, 255, 255, 0.12)"
+                      : "rgba(0, 0, 0, 0.06)",
+                    opacity: pressed ? 0.7 : 1,
+                  },
+                ]}
+              >
+                <AppSymbol
+                  name="stop.fill"
+                  fallback="square"
+                  size={11}
+                  color={theme.textPrimary}
+                />
+              </Pressable>
+            </View>
           </View>
-
-          {isSpeaking && onInterrupt ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Interrupt speech"
-              style={[styles.miniActionBtn, { backgroundColor: theme.surfaceMuted }]}
-              onPress={onInterrupt}
-            >
-              <Feather name="pause" size={13} color={theme.textPrimary} />
-            </Pressable>
-          ) : null}
-
+        </GlassSurface>
+      ) : status === "connecting" ? (
+        <GlassSurface
+          borderRadius={18}
+          glassStyle="regular"
+          blurIntensity={85}
+          style={styles.pillGlassWrapper}
+        >
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel="End voice session"
-            style={[styles.miniActionBtn, { backgroundColor: theme.surfaceMuted }]}
-            onPress={onToggle}
+            accessibilityLabel="Connecting to voice session. Tap to cancel"
+            onPress={handleToggle}
+            style={({ pressed }) => [
+              styles.glassCtaButton,
+              {
+                opacity: pressed ? 0.75 : 1,
+                transform: [{ scale: pressed ? 0.97 : 1 }],
+              },
+            ]}
           >
-            <Feather name="x" size={14} color={theme.destructive} />
+            <ActivityIndicator size="small" color={theme.textPrimary} />
+            <Text style={[styles.glassCtaLabel, { color: theme.textPrimary }]}>
+              Connecting…
+            </Text>
           </Pressable>
-        </View>
-      ) : status === "connecting" ? (
-        <RippleButton
-          size="md"
-          variant="secondary"
-          loading
-          accessibilityLabel="Connecting to voice session"
-          onPress={onToggle}
-          style={styles.pillButton}
-        >
-          Connecting...
-        </RippleButton>
+        </GlassSurface>
       ) : status === "error" ? (
-        <RippleButton
-          size="md"
-          variant="destructive"
-          icon={<Feather name="alert-circle" size={15} color="#FFFFFF" />}
-          accessibilityLabel="Connection failed. Tap to retry"
-          onPress={onToggle}
-          style={styles.pillButton}
+        <GlassSurface
+          borderRadius={18}
+          glassStyle="regular"
+          blurIntensity={85}
+          style={styles.pillGlassWrapper}
         >
-          Retry Voice
-        </RippleButton>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Connection failed. Tap to retry"
+            onPress={handleToggle}
+            style={({ pressed }) => [
+              styles.glassCtaButton,
+              {
+                opacity: pressed ? 0.75 : 1,
+                transform: [{ scale: pressed ? 0.97 : 1 }],
+              },
+            ]}
+          >
+            <AppSymbol
+              name="exclamationmark.triangle.fill"
+              fallback="alert-circle"
+              size={14}
+              color="#F87171"
+            />
+            <Text style={[styles.glassCtaLabel, { color: "#F87171" }]}>
+              Retry Voice
+            </Text>
+          </Pressable>
+        </GlassSurface>
       ) : (
-        <RippleButton
-          size="md"
-          variant="default"
-          icon={<Feather name="mic" size={15} color={theme.actionPrimaryLabel} />}
-          accessibilityLabel="Start real-time voice session"
-          onPress={onToggle}
-          style={styles.pillButton}
+        <GlassSurface
+          borderRadius={18}
+          glassStyle="regular"
+          blurIntensity={85}
+          style={styles.pillGlassWrapper}
         >
-          Start Voice
-        </RippleButton>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Start real-time voice session"
+            onPress={handleToggle}
+            style={({ pressed }) => [
+              styles.glassCtaButton,
+              {
+                opacity: pressed ? 0.75 : 1,
+                transform: [{ scale: pressed ? 0.97 : 1 }],
+              },
+            ]}
+          >
+            <AppSymbol
+              name="mic.fill"
+              fallback="mic"
+              size={14}
+              color={theme.textPrimary}
+            />
+            <Text style={[styles.glassCtaLabel, { color: theme.textPrimary }]}>
+              Start Voice
+            </Text>
+          </Pressable>
+        </GlassSurface>
       )}
     </View>
   );
@@ -149,67 +222,85 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     gap: 8,
   },
-  citationBadge: {
+  toastSurface: {
+    shadowColor: "#000000",
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.1,
+    shadowRadius: 8,
+    elevation: 3,
+  },
+  toastInner: {
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
     paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 20,
-    borderWidth: StyleSheet.hairlineWidth,
-    shadowColor: "#000000",
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.12,
-    shadowRadius: 6,
-    elevation: 3,
+    paddingVertical: 7,
   },
-  citationText: {
-    fontSize: 12,
-    fontWeight: "600",
+  toastText: {
+    fontSize: 13,
+    fontWeight: "500",
+    maxWidth: 240,
+  },
+  connectedSurface: {
+    shadowColor: "#000000",
+    shadowOffset: { width: 0, height: 6 },
+    shadowOpacity: 0.14,
+    shadowRadius: 14,
+    elevation: 6,
   },
   connectedBar: {
     flexDirection: "row",
     alignItems: "center",
-    paddingLeft: 14,
+    justifyContent: "space-between",
+    minHeight: 50,
+    paddingLeft: 16,
     paddingRight: 8,
     paddingVertical: 7,
-    borderRadius: 24,
-    borderWidth: StyleSheet.hairlineWidth,
-    shadowColor: "#000000",
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.15,
-    shadowRadius: 10,
-    elevation: 4,
     gap: 10,
   },
-  statusDotRow: {
+  statusCluster: {
     flexDirection: "row",
     alignItems: "center",
     gap: 8,
   },
-  pulseDot: {
-    width: 8,
-    height: 8,
-    borderRadius: 4,
-  },
   connectedLabel: {
-    fontSize: 13,
+    fontSize: 14,
     fontWeight: "600",
+    letterSpacing: -0.2,
+    fontVariant: ["tabular-nums"],
   },
-  miniActionBtn: {
-    width: 28,
-    height: 28,
-    borderRadius: 14,
+  actionsCluster: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  circleBtn: {
+    width: 30,
+    height: 30,
+    borderRadius: 15,
     alignItems: "center",
     justifyContent: "center",
   },
-  pillButton: {
-    borderRadius: 24,
+  pillGlassWrapper: {
+    borderRadius: 18,
     shadowColor: "#000000",
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.15,
-    shadowRadius: 10,
-    elevation: 4,
+    shadowOffset: { width: 0, height: 3 },
+    shadowOpacity: 0.12,
+    shadowRadius: 8,
+    elevation: 3,
+  },
+  glassCtaButton: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    height: 34,
+    paddingHorizontal: 14,
+    gap: 6,
+  },
+  glassCtaLabel: {
+    fontSize: 13.5,
+    fontWeight: "600",
+    letterSpacing: -0.2,
   },
 });
 

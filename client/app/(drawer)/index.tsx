@@ -10,6 +10,7 @@ import { RippleButton } from "@/components/primitives/ripple-button";
 import { EmptyCollectionState } from "@/components/blocks/empty-collection-v1";
 import { PdfCanvas, type PdfCanvasRef } from "@/components/organisms/pdf-canvas";
 import { VoicePill } from "@/components/organisms/voice-pill";
+import { SpokenAnswerCard } from "@/components/organisms/spoken-answer-card";
 import { useVoiceSession } from "@/hooks/use-voice-session";
 import { useOnboarding } from "@/context/onboarding-context";
 import { useTheme } from "@/context/theme-context";
@@ -214,7 +215,7 @@ export default function DocumentCanvasScreen() {
             >
               <Text style={[styles.pagePillText, { color: theme.textPrimary }]}>
                 {activeDoc.currentPage}
-                <Text style={{ color: theme.textTertiary }}>
+                <Text style={{ color: theme.textSecondary }}>
                   {" "}
                   / {activeDoc.pageCount}
                 </Text>
@@ -222,17 +223,36 @@ export default function DocumentCanvasScreen() {
             </View>
           )}
 
-          {/* Bottom Floating Voice Pill */}
-          <VoicePill
-            status={voiceSession.status}
-            activePage={activeDoc.currentPage}
-            lastCitation={voiceSession.lastCitation}
-            lastTranscript={voiceSession.lastTranscript}
-            isSpeaking={voiceSession.isSpeaking}
-            onToggle={voiceSession.toggle}
-            onInterrupt={voiceSession.interrupt}
-            style={[styles.floatingVoicePill, { bottom: insets.bottom + 16 }]}
-          />
+          {/* Bottom Floating Overlay Stack (Answer Card + Voice Pill) */}
+          <View
+            pointerEvents="box-none"
+            style={[styles.bottomOverlayStack, { bottom: insets.bottom + 14 }]}
+          >
+            {voiceSession.assistantResponse && (
+              <SpokenAnswerCard
+                answerText={voiceSession.assistantResponse}
+                primaryAnchorPage={voiceSession.primaryAnchorPage}
+                currentPage={activeDoc.currentPage}
+                autoScroll={voiceSession.autoScroll}
+                onToggleAutoScroll={voiceSession.toggleAutoScroll}
+                onNavigatePage={(page) => {
+                  console.log(`[DocumentCanvasScreen] User tapped navigation to Page ${page}`);
+                  pdfCanvasRef.current?.setPage(page);
+                }}
+                onClose={voiceSession.clearAssistantResponse}
+              />
+            )}
+
+            <VoicePill
+              status={voiceSession.status}
+              lastTranscript={
+                voiceSession.assistantResponse ? null : voiceSession.userTranscript
+              }
+              isSpeaking={voiceSession.isSpeaking}
+              onToggle={voiceSession.toggle}
+              onInterrupt={voiceSession.interrupt}
+            />
+          </View>
         </View>
       ) : (
         <EmptyCollectionState
@@ -319,12 +339,14 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: "600",
     letterSpacing: -0.2,
+    fontVariant: ["tabular-nums"],
   },
-  floatingVoicePill: {
+  bottomOverlayStack: {
     position: "absolute",
-    left: 0,
-    right: 0,
+    left: 16,
+    right: 16,
     alignItems: "center",
-    zIndex: 20,
+    gap: 10,
+    zIndex: 25,
   },
 });
