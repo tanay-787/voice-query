@@ -5,8 +5,7 @@ import { StatusBar } from "expo-status-bar";
 import { useNavigation } from "expo-router";
 import type { DrawerNavigationProp } from "expo-router/drawer";
 import * as DocumentPicker from "expo-document-picker";
-import { Feather } from "@expo/vector-icons";
-import { RippleButton } from "@/components/primitives/ripple-button";
+import { AppSymbol } from "@/components/primitives/app-symbol";
 import { EmptyCollectionState } from "@/components/blocks/empty-collection-v1";
 import { PdfCanvas, type PdfCanvasRef } from "@/components/organisms/pdf-canvas";
 import { VoicePill } from "@/components/organisms/voice-pill";
@@ -88,6 +87,34 @@ export default function DocumentCanvasScreen() {
     );
   };
 
+  const handleOpenDocumentMenu = () => {
+    if (!activeDoc) return;
+    Alert.alert(
+      activeDoc.name,
+      activeDoc.pageCount > 0 ? `Page ${activeDoc.currentPage} of ${activeDoc.pageCount}` : undefined,
+      [
+        {
+          text: "Import New Document",
+          onPress: handlePickDocument,
+        },
+        ...(activeDoc.syncStatus === "error"
+          ? [
+              {
+                text: "Retry Server Sync",
+                onPress: () => syncDocument(activeDoc.id),
+              },
+            ]
+          : []),
+        {
+          text: "Delete Document",
+          style: "destructive",
+          onPress: handleDeleteActiveDocument,
+        },
+        { text: "Cancel", style: "cancel" },
+      ]
+    );
+  };
+
   return (
     <View style={[styles.container, { backgroundColor: theme.background }]}>
       <StatusBar style={isDark ? "light" : "dark"} />
@@ -99,18 +126,28 @@ export default function DocumentCanvasScreen() {
           {
             paddingTop: insets.top + 8,
             backgroundColor: theme.background,
+            borderBottomColor: theme.borderSubtle,
           },
         ]}
       >
-        <RippleButton
-          size="sm"
-          variant="default"
+        <Pressable
+          accessibilityRole="button"
           accessibilityLabel="Open Sessions"
-          icon={<Feather name="menu" size={13} color={theme.actionPrimaryLabel} />}
+          hitSlop={12}
           onPress={() => navigation.openDrawer()}
+          style={({ pressed }) => [
+            styles.headerIconBtn,
+            { opacity: pressed ? 0.5 : 1 },
+          ]}
         >
-          Sessions
-        </RippleButton>
+          <AppSymbol
+            name="sidebar.left"
+            fallback="menu"
+            size={22}
+            color={theme.textPrimary}
+            weight="regular"
+          />
+        </Pressable>
 
         {activeDoc ? (
           <View style={styles.titleContainer}>
@@ -129,45 +166,41 @@ export default function DocumentCanvasScreen() {
                   style={styles.syncIndicator}
                 />
               ) : activeDoc.syncStatus === "error" ? (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="Retry syncing document to server"
-                  onPress={() => syncDocument(activeDoc.id)}
-                  style={styles.syncIndicator}
-                >
-                  <Feather name="cloud-off" size={13} color={theme.destructive} />
-                </Pressable>
-              ) : (
-                <Feather
-                  name="check-circle"
+                <AppSymbol
+                  name="exclamationmark.icloud"
+                  fallback="alert-circle"
                   size={12}
-                  color={theme.success}
-                  style={styles.syncIndicator}
+                  color={theme.destructive}
                 />
-              )}
+              ) : null}
             </View>
+            {activeDoc.pageCount > 0 ? (
+              <Text style={[styles.docSubtitleText, { color: theme.textSecondary }]}>
+                Page {activeDoc.currentPage} of {activeDoc.pageCount}
+              </Text>
+            ) : null}
           </View>
         ) : null}
 
         {activeDoc ? (
-          <View style={styles.headerActions}>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Import new document"
-              style={[styles.headerActionButton, { backgroundColor: theme.surfaceMuted }]}
-              onPress={handlePickDocument}
-            >
-              <Feather name="plus" size={16} color={theme.textPrimary} />
-            </Pressable>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Delete document"
-              style={[styles.headerActionButton, { backgroundColor: theme.surfaceMuted }]}
-              onPress={handleDeleteActiveDocument}
-            >
-              <Feather name="trash-2" size={15} color={theme.destructive} />
-            </Pressable>
-          </View>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Document options"
+            hitSlop={12}
+            onPress={handleOpenDocumentMenu}
+            style={({ pressed }) => [
+              styles.headerIconBtn,
+              { opacity: pressed ? 0.5 : 1 },
+            ]}
+          >
+            <AppSymbol
+              name="ellipsis.circle"
+              fallback="more-horizontal"
+              size={22}
+              color={theme.textPrimary}
+              weight="regular"
+            />
+          </Pressable>
         ) : (
           <Pressable
             accessibilityRole="button"
@@ -198,30 +231,6 @@ export default function DocumentCanvasScreen() {
               voiceSession.sendReadingPosition(page);
             }}
           />
-
-          {/* Top-Right Floating Page Pill */}
-          {activeDoc.pageCount > 0 && (
-            <View
-              pointerEvents="none"
-              style={[
-                styles.pagePill,
-                {
-                  backgroundColor: isDark
-                    ? "rgba(24, 24, 27, 0.88)"
-                    : "rgba(255, 255, 255, 0.90)",
-                  borderColor: theme.borderSubtle,
-                },
-              ]}
-            >
-              <Text style={[styles.pagePillText, { color: theme.textPrimary }]}>
-                {activeDoc.currentPage}
-                <Text style={{ color: theme.textSecondary }}>
-                  {" "}
-                  / {activeDoc.pageCount}
-                </Text>
-              </Text>
-            </View>
-          )}
 
           {/* Bottom Floating Overlay Stack (Answer Card + Voice Pill) */}
           <View
@@ -270,11 +279,12 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   header: {
-    paddingHorizontal: 20,
-    paddingBottom: 8,
+    paddingHorizontal: 16,
+    paddingBottom: 10,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
+    borderBottomWidth: StyleSheet.hairlineWidth,
     zIndex: 10,
     gap: 12,
   },
@@ -282,14 +292,16 @@ const styles = StyleSheet.create({
     flex: 1,
     paddingHorizontal: 8,
     alignItems: "center",
+    justifyContent: "center",
   },
   titleRow: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
-    gap: 6,
+    gap: 4,
   },
   syncIndicator: {
+    marginLeft: 2,
     padding: 2,
   },
   docTitleText: {
@@ -297,17 +309,18 @@ const styles = StyleSheet.create({
     fontWeight: "600",
     letterSpacing: -0.2,
   },
-  headerActions: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
+  docSubtitleText: {
+    fontSize: 11,
+    fontWeight: "500",
+    letterSpacing: -0.1,
+    fontVariant: ["tabular-nums"],
+    marginTop: 1,
   },
-  headerActionButton: {
-    width: 32,
-    height: 32,
-    borderRadius: 16,
+  headerIconBtn: {
     alignItems: "center",
     justifyContent: "center",
+    minWidth: 28,
+    minHeight: 28,
   },
   debugButton: {
     paddingHorizontal: 10,
@@ -319,27 +332,6 @@ const styles = StyleSheet.create({
   canvasContainer: {
     flex: 1,
     position: "relative",
-  },
-  pagePill: {
-    position: "absolute",
-    top: 12,
-    right: 16,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 14,
-    borderWidth: 1,
-    shadowColor: "#000",
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.08,
-    shadowRadius: 4,
-    elevation: 3,
-    zIndex: 10,
-  },
-  pagePillText: {
-    fontSize: 12,
-    fontWeight: "600",
-    letterSpacing: -0.2,
-    fontVariant: ["tabular-nums"],
   },
   bottomOverlayStack: {
     position: "absolute",
