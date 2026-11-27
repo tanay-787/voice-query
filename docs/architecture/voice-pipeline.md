@@ -91,8 +91,11 @@ sequenceDiagram
     User->>Mic: "What is this paper about?"
     Mic->>WS: Binary PCM chunks (16kHz)
     WS->>Srv: Process VAD -> Azure STT -> Azure LLM
-    Srv-->>WS: Frame: TRANSCRIPTION ("What is this paper about?")
+    Srv-->>WS: Frame: TRANSCRIPTION (User)
+    WS-->>Hook: TRANSCRIPTION (User Query)
     Srv-->>WS: Frame: NAVIGATE_PAGE (Page 1)
+    WS-->>Hook: NAVIGATE_PAGE (Page 1)
+    Hook->>Hook: onCitationNavigate(Page 1) [Auto-scroll PDF]
 
     Note over Srv,Player: TURN 1: Assistant Speaking
     Srv-->>WS: Frame: BOT_STARTED_SPEAKING
@@ -107,6 +110,9 @@ sequenceDiagram
 
     Srv-->>WS: Frame: BOT_STOPPED_SPEAKING
     WS-->>Hook: BOT_STOPPED_SPEAKING
+    Srv-->>WS: Frame: TRANSCRIPTION (Assistant)
+    WS-->>Hook: TRANSCRIPTION (Spoken Answer Card)
+
     Hook->>Player: playBufferedTurn()
     Player->>Player: setAudioModeAsync(.playback) + setActive(true)
     Player->>Player: Package PCM chunks into temp WAV
@@ -121,7 +127,9 @@ sequenceDiagram
     Hook->>Mic: setAudioModeAsync(.record) + audioStream.start()
     Mic-->>Hook: Native 16kHz stream active
 
-    Note over User,Mic: TURN 2: User Speaking
+    Note over User,Mic: TURN 2: User Speaking (Biased by Reading Position)
+    Hook->>WS: Frame: SET_READING_POSITION (Page 2)
+    WS->>Srv: Update RAG context bias to Page 2
     User->>Mic: "Can you explain the attention mechanism?"
     Mic->>WS: Binary PCM chunks (16kHz)
 ```

@@ -45,8 +45,21 @@ export function useVoiceSession({
   const statusRef = useRef<VoiceSessionStatus>("disconnected");
   statusRef.current = status;
 
-  const [lastCitation, setLastCitation] = useState<{ page: number; quote?: string } | null>(null);
-  const [lastTranscript, setLastTranscript] = useState<string | null>(null);
+  const [lastCitation, setLastCitation] = useState<{
+    page: number;
+    quote?: string;
+    primary?: boolean;
+  } | null>(null);
+  const [userTranscript, setUserTranscript] = useState<string | null>(null);
+  const [assistantResponse, setAssistantResponse] = useState<string | null>(null);
+  const [primaryAnchorPage, setPrimaryAnchorPage] = useState<number | null>(null);
+  const [autoScroll, setAutoScroll] = useState<boolean>(true);
+  const autoScrollRef = useRef<boolean>(true);
+  autoScrollRef.current = autoScroll;
+
+  // Track whether auto-navigation has already occurred for the current turn
+  const hasNavigatedThisTurnRef = useRef<boolean>(false);
+
   const [isSpeaking, setIsSpeaking] = useState<boolean>(false);
   const isSpeakingRef = useRef<boolean>(false);
 
@@ -83,6 +96,7 @@ export function useVoiceSession({
     if (audioStream.isStreaming) return;
 
     isStartingRecordingRef.current = true;
+    hasNavigatedThisTurnRef.current = false;
     try {
       const perm = await requestRecordingPermissionsAsync();
       if (!perm.granted) {
@@ -208,10 +222,33 @@ export function useVoiceSession({
       },
       onEvent: (event: VoiceSessionEvent) => {
         if (event.type === "NAVIGATE_PAGE") {
-          setLastCitation({ page: event.page, quote: event.quote });
-          onCitationNavigateRef.current?.(event.page);
+          const isPrimary = event.primary ?? true;
+          setLastCitation({ page: event.page, quote: event.quote, primary: isPrimary });
+          if (isPrimary) {
+            setPrimaryAnchorPage(event.page);
+            if (autoScrollRef.current && !hasNavigatedThisTurnRef.current) {
+              console.log(`[useVoiceSession] Auto-navigating (NAVIGATE_PAGE) to primary Page ${event.page}`);
+              hasNavigatedThisTurnRef.current = true;
+              onCitationNavigateRef.current?.(event.page);
+            }
+          }
         } else if (event.type === "TRANSCRIPTION") {
-          setLastTranscript(event.text);
+          if (event.role === "assistant") {
+            setAssistantResponse(event.text);
+            if (event.primary_page) {
+              setPrimaryAnchorPage(event.primary_page);
+              if (autoScrollRef.current && !hasNavigatedThisTurnRef.current) {
+                console.log(
+                  `[useVoiceSession] Auto-navigating (TRANSCRIPTION fallback) to primary Page ${event.primary_page}`
+                );
+                hasNavigatedThisTurnRef.current = true;
+                onCitationNavigateRef.current?.(event.primary_page);
+              }
+            }
+          } else {
+            hasNavigatedThisTurnRef.current = false;
+            setUserTranscript(event.text);
+          }
         } else if (event.type === "BOT_STARTED_SPEAKING") {
           setIsSpeakingSync(true);
           stopRecording();
@@ -232,6 +269,7 @@ export function useVoiceSession({
               startRecording();
             });
         } else if (event.type === "INTERRUPT") {
+          hasNavigatedThisTurnRef.current = false;
           if (rearmTimerRef.current) {
             clearTimeout(rearmTimerRef.current);
             rearmTimerRef.current = null;
@@ -291,6 +329,12 @@ export function useVoiceSession({
     clientRef.current?.sendReadingPosition(page);
   }, []);
 
+  const clearAssistantResponse = useCallback(() => {
+    setAssistantResponse(null);
+    setPrimaryAnchorPage(null);
+    hasNavigatedThisTurnRef.current = false;
+  }, []);
+
   return {
     status,
     isConnected: status === "connected",
@@ -298,7 +342,14 @@ export function useVoiceSession({
     isListening: isStreaming,
     isSpeaking,
     lastCitation,
-    lastTranscript,
+    lastTranscript: userTranscript,
+    userTranscript,
+    assistantResponse,
+    primaryAnchorPage,
+    autoScroll,
+    setAutoScroll,
+    toggleAutoScroll: () => setAutoScroll((prev) => !prev),
+    clearAssistantResponse,
     connect,
     disconnect,
     toggle,

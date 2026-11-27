@@ -13,6 +13,7 @@ export interface SessionReadyEvent {
 export interface NavigatePageEvent {
   type: "NAVIGATE_PAGE";
   page: number;
+  primary?: boolean;
   quote?: string;
 }
 
@@ -20,6 +21,7 @@ export interface TranscriptionEvent {
   type: "TRANSCRIPTION";
   role: "user" | "assistant";
   text: string;
+  primary_page?: number;
 }
 
 export interface InterruptEvent {
