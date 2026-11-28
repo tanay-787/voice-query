@@ -184,3 +184,32 @@ export async function uploadPdfDocument(
     throw error;
   }
 }
+
+/**
+ * Deletes a document session, its extracted pages, and associated storage blobs from the backend.
+ */
+export async function deleteDocumentApi(docId: string): Promise<boolean> {
+  const baseUrl = getApiBaseUrl();
+  const endpoint = `${baseUrl}/api/documents/${encodeURIComponent(docId)}`;
+  console.log(`[API] Deleting document ${docId} from backend at ${endpoint}...`);
+
+  try {
+    const res = await fetch(endpoint, {
+      method: "DELETE",
+      headers: {
+        Accept: "application/json",
+      },
+    });
+
+    if (res.ok || res.status === 404) {
+      console.log(`[API] Successfully purged document ${docId} from backend.`);
+      return true;
+    } else {
+      console.warn(`[API] Backend returned status ${res.status} when deleting ${docId}`);
+      return false;
+    }
+  } catch (err: any) {
+    console.warn(`[API] Failed to delete document ${docId} from backend:`, err?.message ?? err);
+    return false;
+  }
+}

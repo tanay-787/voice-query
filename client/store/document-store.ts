@@ -11,7 +11,7 @@ import {
   getActiveDocId,
   setActiveDocId,
 } from "@/db/document-repository";
-import { checkServerHealth, uploadPdfDocument } from "@/services/api";
+import { checkServerHealth, deleteDocumentApi, uploadPdfDocument } from "@/services/api";
 
 export type { DocumentItem };
 
@@ -244,6 +244,12 @@ export const useDocumentStore = create<DocumentStore>((set, get) => ({
     } catch (err) {
       console.warn("[DocumentStore] Failed to delete record from SQLite:", err);
     }
+
+    // Purge document metadata, pages, and storage blobs from backend asynchronously
+    const targetServerId = docToDelete?.serverDocId || id;
+    deleteDocumentApi(targetServerId).catch((err) => {
+      console.warn(`[DocumentStore] Failed to purge backend document ${targetServerId}:`, err);
+    });
 
     const remainingDocs = get().documents.filter((d) => d.id !== id);
     let nextActiveId = get().activeDocId;
