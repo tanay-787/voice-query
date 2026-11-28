@@ -117,7 +117,10 @@ CRITICAL INSTRUCTIONS:
    - Highlight the 2-3 most critical points, surprising clauses, or vital takeaways.
    - Conclude with a conversational prompt suggesting what the user might want to explore.
 2. "overview": A concise 2-3 sentence high-level summary.
-3. "key_takeaways": Array of objects: [{"point": "description", "page": 1}] citing specific page numbers where possible.
+3. "key_takeaways": Array of 3 to 5 objects: [{"point": "Takeaway description", "page": <page_number>}].
+   - CRITICAL CITATION ACCURACY: Cite the EXACT page number where each specific concept, architecture diagram, methodology, formula, table, or finding appears.
+   - Use the DOCUMENT STRUCTURAL INDEX and page excerpt headers (=== [PAGE X] ===) to verify page numbers.
+   - DO NOT default every takeaway to Page 1 unless the document is literally a single-page document. Distribute citations across the relevant sections and pages (e.g. Page 1 for opening problem/scope, Page 3 for architecture/methods, Page 8 for results/evaluation).
 4. "definitions": Array of objects: [{"term": "Term Name", "definition": "Clear explanation"}].
 
 Respond strictly with valid JSON conforming to this schema:
@@ -125,13 +128,24 @@ Respond strictly with valid JSON conforming to this schema:
   "title": "Document Title",
   "overview": "Overview text...",
   "spoken_briefing": "Spoken script...",
-  "key_takeaways": [{"point": "...", "page": 1}],
+  "key_takeaways": [
+    {"point": "Opening problem statement or core thesis...", "page": 1},
+    {"point": "Key architectural model or primary mechanism...", "page": 3},
+    {"point": "Core empirical results, benchmarks, or key conclusions...", "page": 8}
+  ],
   "definitions": [{"term": "...", "definition": "..."}]
 }
 """
 
+HEADING_REGEX = re.compile(
+    r"^(?:[0-9]+(?:\.[0-9]+)*\s+[A-Za-z]|Figure\s+\d+|Table\s+\d+|Fig\.\s+\d+|"
+    r"Abstract|Introduction|Background|Architecture|Model|Method|Approach|Training|"
+    r"Results?|Experiments?|Evaluation|Discussion|Conclusions?|Related Work|References|Appendix)",
+    re.IGNORECASE,
+)
 
-def generate_document_structure_index(pages: list[dict], max_pages: int = 40) -> str:
+
+def generate_document_structure_index(pages: list[dict], max_pages: int = 50) -> str:
     """
     Builds a lightweight structural index of the document (headings/topics per page).
     Gives the voice LLM global visibility across all pages without bloating prompt tokens.
@@ -140,32 +154,212 @@ def generate_document_structure_index(pages: list[dict], max_pages: int = 40) ->
     for p in pages[:max_pages]:
         p_num = p.get("page", 1)
         raw_text = p.get("text", "")
-        # Extract prominent lines (e.g. section titles or opening phrase)
-        lines = [line.strip() for line in raw_text.split("\n") if 4 <= len(line.strip()) <= 90]
+        lines = [line.strip() for line in raw_text.split("\n") if 4 <= len(line.strip()) <= 100]
+
+        # Filter out noisy running headers, pure digits, URLs, and arXiv stamps
         clean_lines = [
-            line_item for line_item in lines
-            if not re.match(r"^\d+$", line_item) and not line_item.startswith("http")
+            line_item
+            for line_item in lines
+            if not re.match(r"^\d+$", line_item)
+            and not line_item.startswith("http")
+            and not re.match(r"^arXiv:", line_item, re.IGNORECASE)
+            and not re.match(r"^(?:page|p\.)\s*\d+", line_item, re.IGNORECASE)
         ]
-        sample = "; ".join(clean_lines[:2]) if clean_lines else "Content page"
-        entries.append(f"Page {p_num}: {sample[:100]}")
+
+        # First pass: find explicit section headings, figures, tables
+        headings = [item for item in clean_lines if HEADING_REGEX.match(item)]
+
+        # Second pass: detect short Title Case or ALL CAPS lines that look like headings
+        if not headings:
+            headings = [
+                item
+                for item in clean_lines
+                if len(item) <= 60
+                and not item.endswith((".", ",", ";"))
+                and (item.isupper() or item.istitle())
+            ]
+
+        if headings:
+            sample = "; ".join(headings[:3])
+        elif clean_lines:
+            sample = clean_lines[0]
+        else:
+            sample = "Content page"
+
+        entries.append(f"Page {p_num}: {sample[:120]}")
 
     return "\n".join(entries)
 
 
-def distill_document_for_briefing(document_text: str, max_chars: int = 6000) -> str:
+def distill_document_for_briefing(
+    pages: list[dict] | None = None,
+    document_text: str | None = None,
+    max_chars: int = 8500,
+) -> str:
     """
-    Distills document text to fit safely within token rate limits and keep response latency sub-2s.
-    Extracts the introduction/abstract (first 70%) and conclusion (last 30%).
+    Distills document content across pages to fit safely within token rate limits
+    while guaranteeing multi-page visibility (opening, methodology, results, conclusion).
     """
-    if len(document_text) <= max_chars:
-        return document_text
+    # 1. Resolve pages if not provided directly
+    if not pages and document_text:
+        splits = re.split(r"--- \[Page (\d+)\] ---", document_text)
+        if len(splits) > 2:
+            pages = []
+            for i in range(1, len(splits), 2):
+                p_num = int(splits[i])
+                p_text = splits[i + 1].strip()
+                pages.append({"page": p_num, "text": p_text})
 
-    head_chars = int(max_chars * 0.70)
-    tail_chars = max_chars - head_chars
+    # If still no pages or single page, fall back to simple bounded text
+    if not pages:
+        doc_str = document_text or ""
+        if len(doc_str) <= max_chars:
+            return doc_str
+        head_chars = int(max_chars * 0.70)
+        tail_chars = max_chars - head_chars
+        return f"{doc_str[:head_chars]}\n\n[... content omitted for executive briefing ...]\n\n{doc_str[-tail_chars:]}"
 
-    head = document_text[:head_chars]
-    tail = document_text[-tail_chars:]
-    return f"{head}\n\n[... content omitted for executive briefing ...]\n\n{tail}"
+    page_count = len(pages)
+    if page_count == 1:
+        single_text = pages[0].get("text", "")
+        return f"=== [PAGE 1] ===\n{single_text[:max_chars]}"
+
+    # Short documents (<= 4 pages): include all pages with balanced character budgets
+    if page_count <= 4:
+        per_page_budget = max_chars // page_count
+        sections = []
+        for p in pages:
+            p_num = p.get("page", 1)
+            p_text = p.get("text", "")[:per_page_budget].strip()
+            sections.append(f"=== [PAGE {p_num}] ===\n{p_text}")
+        return "\n\n".join(sections)
+
+    # Multi-page documents (> 4 pages): sample strategically across the document
+    # Always include Page 1 and Last Page
+    selected_indices: set[int] = {0, page_count - 1}
+
+    # Score intermediate pages for informational prominence (headings/figures/methods/results)
+    intermediate_scores: list[tuple[int, int]] = []
+    for idx, p in enumerate(pages[1:-1], start=1):
+        raw_text = p.get("text", "")
+        score = 0
+        if re.search(r"\b(?:architecture|model|transformer|framework|system)\b", raw_text, re.I):
+            score += 4
+        if re.search(
+            r"\b(?:results?|experiments?|evaluation|benchmark|table\s+\d+)\b", raw_text, re.I
+        ):
+            score += 4
+        if re.search(
+            r"\b(?:attention|algorithm|method|mechanism|figure\s+\d+)\b", raw_text, re.I
+        ):
+            score += 3
+        if re.search(r"\b(?:discussion|analysis|performance|metric)\b", raw_text, re.I):
+            score += 2
+        intermediate_scores.append((score, idx))
+
+    intermediate_scores.sort(key=lambda x: x[0], reverse=True)
+    for _, best_idx in intermediate_scores[:3]:
+        selected_indices.add(best_idx)
+
+    # If intermediate selection is still sparse, add evenly spaced samples
+    if len(selected_indices) < 4:
+        quarter = page_count // 4
+        half = page_count // 2
+        three_quarter = (3 * page_count) // 4
+        for sample_idx in [quarter, half, three_quarter]:
+            if 0 <= sample_idx < page_count:
+                selected_indices.add(sample_idx)
+
+    sorted_indices = sorted(selected_indices)
+    sections = []
+    for idx in sorted_indices:
+        p = pages[idx]
+        p_num = p.get("page", idx + 1)
+        raw_text = p.get("text", "")
+        char_limit = 2200 if idx == 0 else (1200 if idx == page_count - 1 else 1600)
+        p_excerpt = raw_text[:char_limit].strip()
+        sections.append(f"=== [PAGE {p_num}] ===\n{p_excerpt}")
+
+    return "\n\n".join(sections)
+
+
+def refine_takeaway_citations(
+    takeaways: list[dict],
+    pages: list[dict] | None,
+    page_count: int,
+) -> list[dict]:
+    """
+    Validates, bounds-checks, and refines takeaway citations.
+    Ensures citations point to their true primary anchor page by scoring keyword overlap
+    against the actual page texts and section headings.
+    """
+    if not takeaways or page_count <= 1 or not pages:
+        for item in takeaways:
+            if isinstance(item, dict):
+                item["page"] = 1
+        return takeaways
+
+    stop_words = {
+        "the", "and", "for", "with", "that", "this", "from", "are", "was", "were",
+        "will", "can", "into", "over", "such", "than", "more", "most", "each",
+        "page", "document", "their", "have", "been", "also", "which", "used", "about"
+    }
+
+    # Pre-extract vocabulary per page from the first 1,500 characters of each page
+    page_keyword_sets: list[tuple[int, set[str]]] = []
+    for p in pages:
+        p_num = p.get("page", 1)
+        text = p.get("text", "")
+        prominent = text[:1500].lower()
+        words = {
+            w for w in re.findall(r"\b[a-z]{3,}\b", prominent)
+            if w not in stop_words
+        }
+        if words:
+            page_keyword_sets.append((p_num, words))
+
+    for item in takeaways:
+        if not isinstance(item, dict):
+            continue
+
+        p = item.get("page")
+        if p is None or not isinstance(p, int) or p < 1 or p > page_count:
+            p = 1
+            item["page"] = 1
+
+        point_text = item.get("point", "").lower()
+        point_words = {
+            w for w in re.findall(r"\b[a-z]{3,}\b", point_text)
+            if w not in stop_words
+        }
+        if not point_words:
+            continue
+
+        # Score current assigned page
+        curr_page_score = 0
+        for p_num, p_words in page_keyword_sets:
+            if p_num == p:
+                curr_page_score = len(point_words & p_words)
+                break
+
+        # Find best matching page across all pages
+        best_page = p
+        best_score = curr_page_score
+        for p_num, p_words in page_keyword_sets:
+            score = len(point_words & p_words)
+            effective_score = score
+            if p == 1 and p_num > 1:
+                effective_score += 1
+
+            if effective_score > best_score:
+                best_score = effective_score
+                best_page = p_num
+
+        # If another page has a significantly higher match, reassign citation
+        if best_page != p and (best_score >= 3 and best_score > curr_page_score + 2):
+            item["page"] = best_page
+
+    return takeaways
 
 
 def build_fallback_briefing(title_hint: str, document_text: str) -> dict:
@@ -198,14 +392,40 @@ def build_fallback_briefing(title_hint: str, document_text: str) -> dict:
     }
 
 
-def generate_document_briefing(title_hint: str, document_text: str) -> dict:
+def generate_document_briefing(
+    title_hint: str,
+    document_text: str,
+    pages: list[dict] | None = None,
+) -> dict:
     client = get_azure_client()
 
+    # Reconstruct pages from document_text if not provided
+    if not pages and document_text:
+        splits = re.split(r"--- \[Page (\d+)\] ---", document_text)
+        if len(splits) > 2:
+            pages = []
+            for i in range(1, len(splits), 2):
+                p_num = int(splits[i])
+                p_text = splits[i + 1].strip()
+                pages.append({"page": p_num, "text": p_text})
+
+    page_count = len(pages) if pages else 1
+    structure_index = generate_document_structure_index(pages) if pages else ""
+
     # Retry loop with progressively smaller token budgets and backoff
-    attempts = [6000, 3000]
+    attempts = [8500, 4500]
     for attempt_idx, budget in enumerate(attempts):
-        preview = distill_document_for_briefing(document_text, max_chars=budget)
-        prompt = f"Document Title Hint: {title_hint}\n\nDocument Content:\n{preview}"
+        preview = distill_document_for_briefing(
+            pages=pages, document_text=document_text, max_chars=budget
+        )
+        prompt = (
+            f"Document Title: {title_hint}\n"
+            f"Total Pages: {page_count}\n\n"
+            f"DOCUMENT STRUCTURAL INDEX (PAGE-BY-PAGE TOPICS):\n"
+            f"{structure_index}\n\n"
+            f"REPRESENTATIVE DOCUMENT EXCERPTS:\n"
+            f"{preview}"
+        )
 
         try:
             response = client.complete(
@@ -214,21 +434,31 @@ def generate_document_briefing(title_hint: str, document_text: str) -> dict:
                     UserMessage(content=prompt),
                 ],
                 model=AZURE_AI_MODEL,
-                temperature=0.3,
-                max_tokens=1200,
+                temperature=0.2,
+                max_tokens=1400,
             )
 
             raw_json = response.choices[0].message.content
+            parsed = None
             try:
-                return json.loads(raw_json)
+                parsed = json.loads(raw_json)
             except Exception:
                 match = re.search(r"\{.*\}", raw_json, re.DOTALL)
                 if match:
-                    return json.loads(match.group(0))
-                raise
+                    parsed = json.loads(match.group(0))
+
+            if isinstance(parsed, dict):
+                # Validate and refine takeaway citations
+                if "key_takeaways" in parsed and isinstance(parsed["key_takeaways"], list):
+                    parsed["key_takeaways"] = refine_takeaway_citations(
+                        parsed["key_takeaways"], pages, page_count
+                    )
+                return parsed
 
         except HttpResponseError as err:
-            is_rate_limit = getattr(err, "status_code", None) == 429 or "rate_limit" in str(err).lower()
+            is_rate_limit = (
+                getattr(err, "status_code", None) == 429 or "rate_limit" in str(err).lower()
+            )
             if is_rate_limit:
                 wait_time = (attempt_idx + 1) * 3
                 print(
