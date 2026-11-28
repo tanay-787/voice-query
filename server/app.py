@@ -182,7 +182,12 @@ def _signal_briefing_ready(doc_id: str):
             event.set()
 
 
-def async_enhance_document_briefing(doc_id: str, filename: str, full_text: str):
+def async_enhance_document_briefing(
+    doc_id: str,
+    filename: str,
+    full_text: str,
+    pages: list[dict] | None = None,
+):
     """
     Background worker that runs the full LLM executive briefing extraction
     and synthesizes Jenny audio without holding the client's HTTP upload connection open.
@@ -190,7 +195,9 @@ def async_enhance_document_briefing(doc_id: str, filename: str, full_text: str):
     """
     try:
         print(f"[BackgroundBriefing] Enhancing AI briefing for '{filename}' ({doc_id})...")
-        briefing = generate_document_briefing(filename, full_text)
+        if not pages:
+            pages = get_document_pages(doc_id)
+        briefing = generate_document_briefing(filename, full_text, pages=pages)
         citations = []
         for item in briefing.get("key_takeaways", []):
             if isinstance(item, dict) and "page" in item:
@@ -397,7 +404,9 @@ def upload_pdf(
         )
 
         # 6. Queue background LLM enrichment so client upload finishes in <400ms!
-        background_tasks.add_task(async_enhance_document_briefing, canonical_id, filename, full_text)
+        background_tasks.add_task(
+            async_enhance_document_briefing, canonical_id, filename, full_text, pages
+        )
         print(f"[Upload] Fast-path ingestion complete in <400ms for {filename} (doc_id={canonical_id})")
 
         return {
@@ -485,7 +494,7 @@ def ingest_url(req: UrlIngestRequest):
                 }
 
         # Generate proactive briefing
-        briefing = generate_document_briefing(title, full_text)
+        briefing = generate_document_briefing(title, full_text, pages=pages)
 
         # Save to Cosmos DB
         saved = save_document_and_pages(
