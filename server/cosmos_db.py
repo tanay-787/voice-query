@@ -16,6 +16,8 @@ _cosmos_client = None
 _docs_container = None
 _pages_container = None
 _interactions_container = None
+_docs_cache: dict[str, dict] = {}
+_pages_cache: dict[str, list[dict]] = {}
 
 
 def get_cosmos_client():
@@ -76,18 +78,27 @@ def save_document_cosmos(doc_data: dict) -> dict:
     container = get_documents_container()
     if container is None:
         raise RuntimeError("Cosmos DB is not configured.")
-    return container.upsert_item(body=doc_data)
+    res = container.upsert_item(body=doc_data)
+    if isinstance(doc_data, dict) and "id" in doc_data:
+        _docs_cache[doc_data["id"]] = doc_data
+    return res
 
 
 def get_document_cosmos(doc_id: str) -> dict | None:
     """
-    Performs an ultra-fast point lookup by document ID.
+    Performs an ultra-fast point lookup by document ID with in-memory caching.
     """
+    if doc_id in _docs_cache:
+        return _docs_cache[doc_id]
+
     container = get_documents_container()
     if container is None:
         return None
     try:
-        return container.read_item(item=doc_id, partition_key=doc_id)
+        doc = container.read_item(item=doc_id, partition_key=doc_id)
+        if doc:
+            _docs_cache[doc_id] = doc
+        return doc
     except exceptions.CosmosResourceNotFoundError:
         return None
 
@@ -140,6 +151,7 @@ def delete_document_cosmos(doc_id: str) -> bool:
     """
     Deletes a document from the documents container.
     """
+    _docs_cache.pop(doc_id, None)
     container = get_documents_container()
     if container is None:
         return False
@@ -183,15 +195,23 @@ def save_document_pages_cosmos(doc_id: str, pages: list[dict]) -> None:
         "updated_at": now,
     }
     container.upsert_item(body=bundle_item)
+    _pages_cache[doc_id] = pages
 
 
 def get_document_pages_cosmos(
     doc_id: str, start_page: int | None = None, end_page: int | None = None
 ) -> list[dict]:
     """
-    Performs fast point-read of the bundled pages item (1 RU).
+    Performs fast point-read of the bundled pages item (1 RU) with in-memory caching.
     Gracefully falls back to intra-partition query for unbundled/legacy documents.
     """
+    # 0. Instant in-memory cache lookup (0.00ms, 0 RUs)
+    if doc_id in _pages_cache:
+        all_pages = _pages_cache[doc_id]
+        if start_page is not None and end_page is not None:
+            return [p for p in all_pages if start_page <= p.get("page", 0) <= end_page]
+        return all_pages
+
     container = get_pages_container()
     if container is None:
         return []
@@ -203,6 +223,7 @@ def get_document_pages_cosmos(
         )
         if bundle_item and "pages" in bundle_item:
             all_pages: list[dict] = bundle_item["pages"]
+            _pages_cache[doc_id] = all_pages
             if start_page is not None and end_page is not None:
                 return [p for p in all_pages if start_page <= p.get("page", 0) <= end_page]
             return all_pages
@@ -239,10 +260,12 @@ def get_document_pages_cosmos(
         bundle = next((it for it in items if it.get("is_bundle")), None)
         if bundle and "pages" in bundle:
             all_pages = bundle["pages"]
+            _pages_cache[doc_id] = all_pages
             if start_page is not None and end_page is not None:
                 return [p for p in all_pages if start_page <= p.get("page", 0) <= end_page]
             return all_pages
 
+        _pages_cache[doc_id] = items
         return items
     except Exception as e:
         print(f"[CosmosDB] Query failed for pages of doc {doc_id}: {e}")
@@ -254,6 +277,7 @@ def delete_document_pages_cosmos(doc_id: str) -> int:
     Deletes all page items for a document in the document_pages container.
     Parallelizes item deletion over a thread pool.
     """
+    _pages_cache.pop(doc_id, None)
     container = get_pages_container()
     if container is None:
         return 0

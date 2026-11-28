@@ -16,6 +16,7 @@ from fastapi import (
     Request,
     UploadFile,
     WebSocket,
+    WebSocketDisconnect,
     status,
 )
 from fastapi.exceptions import RequestValidationError
@@ -582,7 +583,12 @@ async def voice_session_endpoint(websocket: WebSocket, doc_id: str, page: int = 
     Real-time bidirectional Pipecat voice session endpoint.
     Streams 16kHz PCM audio, extracts citations, and synchronizes document viewer.
     """
-    await run_voice_session(websocket, doc_id, initial_page=page)
+    try:
+        await run_voice_session(websocket, doc_id, initial_page=page)
+    except WebSocketDisconnect:
+        print(f"[VoiceEndpoint] WebSocket disconnected cleanly for doc_id={doc_id}")
+    except Exception as e:
+        print(f"[VoiceEndpoint] Error in voice session for doc_id={doc_id}: {e}")
 
 
 if __name__ == "__main__":
