@@ -11,7 +11,7 @@ from azure.ai.inference.models import SystemMessage, UserMessage
 from azure.core.exceptions import HttpResponseError
 from pypdf import PdfReader
 
-from config import AZURE_AI_MODEL
+from config import AZURE_AI_MODEL, AZURE_SPEECH_KEY, AZURE_SPEECH_REGION
 from cosmos_db import (
     count_documents_by_hash_cosmos,
     delete_document_cosmos,
@@ -26,7 +26,12 @@ from cosmos_db import (
     save_interaction_cosmos,
 )
 from dialogue_engine import get_azure_client
-from storage import delete_document_blob
+from storage import (
+    delete_briefing_blob,
+    delete_document_blob,
+    generate_briefing_sas_url,
+    upload_briefing_blob,
+)
 
 
 def calculate_sha256(file_bytes: bytes) -> str:
@@ -147,9 +152,9 @@ def generate_document_structure_index(pages: list[dict], max_pages: int = 40) ->
     return "\n".join(entries)
 
 
-def distill_document_for_briefing(document_text: str, max_chars: int = 12000) -> str:
+def distill_document_for_briefing(document_text: str, max_chars: int = 6000) -> str:
     """
-    Distills document text to fit safely within token rate limits.
+    Distills document text to fit safely within token rate limits and keep response latency sub-2s.
     Extracts the introduction/abstract (first 70%) and conclusion (last 30%).
     """
     if len(document_text) <= max_chars:
@@ -197,7 +202,7 @@ def generate_document_briefing(title_hint: str, document_text: str) -> dict:
     client = get_azure_client()
 
     # Retry loop with progressively smaller token budgets and backoff
-    attempts = [12000, 6000]
+    attempts = [6000, 3000]
     for attempt_idx, budget in enumerate(attempts):
         preview = distill_document_for_briefing(document_text, max_chars=budget)
         prompt = f"Document Title Hint: {title_hint}\n\nDocument Content:\n{preview}"
@@ -210,6 +215,7 @@ def generate_document_briefing(title_hint: str, document_text: str) -> dict:
                 ],
                 model=AZURE_AI_MODEL,
                 temperature=0.3,
+                max_tokens=1200,
             )
 
             raw_json = response.choices[0].message.content
@@ -240,6 +246,44 @@ def generate_document_briefing(title_hint: str, document_text: str) -> dict:
     # If all attempts exhausted or rate-limited, synthesize a clean fallback briefing
     print(f"[Briefing] Falling back to deterministic briefing for '{title_hint}'")
     return build_fallback_briefing(title_hint, document_text)
+
+
+def synthesize_briefing_audio(text: str) -> bytes:
+    """
+    Synthesizes executive briefing text using Azure Speech TTS with JennyNeural (en-US-JennyNeural).
+    Returns 16kHz 16-bit mono PCM RIFF/WAV audio bytes.
+    """
+    if not AZURE_SPEECH_KEY or not AZURE_SPEECH_REGION:
+        raise ValueError("AZURE_SPEECH_KEY or AZURE_SPEECH_REGION is not configured.")
+
+    clean_text = re.sub(r"\[(?:PAGE|PRIMARY_PAGE):?\s*\d+\]", "", text).strip()
+    safe_text = (
+        clean_text.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+        .replace("'", "&apos;")
+    )
+
+    url = f"https://{AZURE_SPEECH_REGION}.tts.speech.microsoft.com/cognitiveservices/v1"
+    headers = {
+        "Ocp-Apim-Subscription-Key": AZURE_SPEECH_KEY,
+        "Content-Type": "application/ssml+xml",
+        "X-Microsoft-OutputFormat": "riff-16khz-16bit-mono-pcm",
+        "User-Agent": "VoiceQuery",
+    }
+    ssml = (
+        f"<speak version='1.0' xml:lang='en-US'>"
+        f"<voice xml:lang='en-US' xml:gender='Female' name='en-US-JennyNeural'>"
+        f"{safe_text}"
+        f"</voice>"
+        f"</speak>"
+    )
+
+    with httpx.Client(timeout=30.0) as client:
+        resp = client.post(url, content=ssml.encode("utf-8"), headers=headers)
+        resp.raise_for_status()
+        return resp.content
 
 
 def save_document_and_pages(
@@ -282,7 +326,7 @@ def save_document_and_pages(
         if pages:
             save_document_pages_cosmos(doc_id, pages)
 
-        # 3. Save initial briefing interaction in interactions container
+        # 3. Save initial briefing interaction in interactions container (marked 'analyzing' until background worker completes)
         citations = []
         for item in briefing.get("key_takeaways", []):
             if isinstance(item, dict) and "page" in item:
@@ -292,7 +336,7 @@ def save_document_and_pages(
             "id": f"int_{doc_id}_briefing",
             "document_id": doc_id,
             "type": "briefing",
-            "status": "completed",
+            "status": "analyzing",
             "user_query": None,
             "ai_response_text": briefing.get("spoken_briefing", ""),
             "overview": briefing.get("overview", ""),
@@ -378,6 +422,11 @@ def clone_document_content(
             "created_at": now,
             "updated_at": now,
         }
+        if target_briefing.get("ai_response_text"):
+            with contextlib.suppress(Exception):
+                audio_bytes = synthesize_briefing_audio(target_briefing["ai_response_text"])
+                upload_briefing_blob(target_doc_id, audio_bytes)
+                target_briefing["audio_url"] = generate_briefing_sas_url(target_doc_id)
         save_interaction_cosmos(target_briefing)
 
         # 4. Promote to 'ready'
@@ -460,6 +509,10 @@ def delete_document(doc_id: str) -> dict:
     # Legacy fallback blob check
     with contextlib.suppress(Exception):
         delete_document_blob(doc_id)
+
+    # Clean up executive briefing audio blob if present
+    with contextlib.suppress(Exception):
+        delete_briefing_blob(doc_id)
 
     found_and_cleaned = doc_deleted or pages_deleted > 0 or interactions_deleted > 0
 

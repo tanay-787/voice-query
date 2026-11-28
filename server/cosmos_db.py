@@ -337,6 +337,25 @@ def get_interactions_cosmos(doc_id: str) -> list[dict]:
     return list(container.query_items(query=query, parameters=params, partition_key=doc_id))
 
 
+def get_briefing_interaction_cosmos(doc_id: str) -> dict | None:
+    """
+    Fetches the executive briefing interaction for a document via point-read (1 RU).
+    Falls back to partition-targeted query if direct point-read raises an exception.
+    """
+    container = get_interactions_container()
+    if container is None:
+        return None
+
+    briefing_id = f"int_{doc_id}_briefing"
+    try:
+        return container.read_item(item=briefing_id, partition_key=doc_id)
+    except Exception:
+        query = "SELECT * FROM c WHERE c.document_id = @doc_id AND c.type = 'briefing'"
+        params: list[dict[str, object]] = [{"name": "@doc_id", "value": doc_id}]
+        items = list(container.query_items(query=query, parameters=params, partition_key=doc_id))
+        return items[0] if items else None
+
+
 def delete_interactions_cosmos(doc_id: str) -> int:
     """
     Deletes all interaction items for a document in the interactions container.

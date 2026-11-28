@@ -1,3 +1,4 @@
+import asyncio
 import contextlib
 import hashlib
 import json
@@ -25,7 +26,12 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from config import DEBUG, PORT
-from cosmos_db import count_documents_by_hash_cosmos, save_document_cosmos, save_interaction_cosmos
+from cosmos_db import (
+    count_documents_by_hash_cosmos,
+    get_briefing_interaction_cosmos,
+    save_document_cosmos,
+    save_interaction_cosmos,
+)
 from dialogue_engine import stream_speech_answer
 from document_engine import (
     build_fallback_briefing,
@@ -40,8 +46,16 @@ from document_engine import (
     get_document_interactions,
     get_document_pages,
     save_document_and_pages,
+    synthesize_briefing_audio,
 )
-from storage import delete_document_blob, generate_sas_url, upload_document_blob
+from storage import (
+    briefing_blob_exists,
+    delete_document_blob,
+    generate_briefing_sas_url,
+    generate_sas_url,
+    upload_briefing_blob,
+    upload_document_blob,
+)
 from voice_pipeline import run_voice_session
 
 app = FastAPI(
@@ -149,11 +163,30 @@ def health():
     }
 
 
+_briefing_events: dict[str, asyncio.Event] = {}
+_main_loop: asyncio.AbstractEventLoop | None = None
+
+
+@app.on_event("startup")
+async def startup_event():
+    global _main_loop
+    _main_loop = asyncio.get_running_loop()
+
+
+def _signal_briefing_ready(doc_id: str):
+    event = _briefing_events.get(doc_id)
+    if event:
+        if _main_loop and _main_loop.is_running():
+            _main_loop.call_soon_threadsafe(event.set)
+        else:
+            event.set()
+
+
 def async_enhance_document_briefing(doc_id: str, filename: str, full_text: str):
     """
     Background worker that runs the full LLM executive briefing extraction
-    without holding the client's HTTP upload connection open.
-    Updates Cosmos DB interaction and document title upon completion.
+    and synthesizes Jenny audio without holding the client's HTTP upload connection open.
+    Updates Cosmos DB interaction and signals waiting clients upon completion.
     """
     try:
         print(f"[BackgroundBriefing] Enhancing AI briefing for '{filename}' ({doc_id})...")
@@ -163,6 +196,19 @@ def async_enhance_document_briefing(doc_id: str, filename: str, full_text: str):
             if isinstance(item, dict) and "page" in item:
                 citations.append({"page": item["page"]})
 
+        spoken_script = briefing.get("spoken_briefing", "")
+        audio_url = None
+        if spoken_script:
+            try:
+                audio_bytes = synthesize_briefing_audio(spoken_script)
+                upload_briefing_blob(doc_id, audio_bytes)
+                audio_url = generate_briefing_sas_url(doc_id)
+                print(
+                    f"[BackgroundBriefing] Synthesized and uploaded briefing audio for {doc_id} ({len(audio_bytes)} bytes)"
+                )
+            except Exception as audio_err:
+                print(f"[BackgroundBriefing] Warning: Failed to synthesize briefing audio: {audio_err}")
+
         now = time.time()
         enhanced_interaction = {
             "id": f"int_{doc_id}_briefing",
@@ -170,7 +216,9 @@ def async_enhance_document_briefing(doc_id: str, filename: str, full_text: str):
             "type": "briefing",
             "status": "completed",
             "user_query": None,
-            "ai_response_text": briefing.get("spoken_briefing", ""),
+            "ai_response_text": spoken_script,
+            "spoken_briefing": spoken_script,
+            "audio_url": audio_url,
             "overview": briefing.get("overview", ""),
             "key_takeaways": briefing.get("key_takeaways", []),
             "definitions": briefing.get("definitions", []),
@@ -189,6 +237,58 @@ def async_enhance_document_briefing(doc_id: str, filename: str, full_text: str):
         print(f"[BackgroundBriefing] Successfully updated briefing for {doc_id}")
     except Exception as e:
         print(f"[BackgroundBriefing] Error enhancing briefing for {doc_id}: {e}")
+    finally:
+        _signal_briefing_ready(doc_id)
+
+
+@app.get("/api/documents/{doc_id}/briefing")
+async def get_document_briefing_endpoint(doc_id: str, wait: int = 0):
+    """
+    Retrieves the executive briefing for a document.
+    If wait > 0 and the briefing is still generating, holds the request
+    (long polling up to `wait` seconds) until generation finishes.
+    """
+    async def _ensure_briefing_audio(briefing_item: dict) -> dict:
+        if not briefing_item.get("spoken_briefing") and briefing_item.get("ai_response_text"):
+            briefing_item["spoken_briefing"] = briefing_item["ai_response_text"]
+
+        has_audio = await asyncio.to_thread(briefing_blob_exists, doc_id)
+        if not has_audio and briefing_item.get("ai_response_text"):
+            try:
+                audio_bytes = await asyncio.to_thread(
+                    synthesize_briefing_audio, briefing_item["ai_response_text"]
+                )
+                await asyncio.to_thread(upload_briefing_blob, doc_id, audio_bytes)
+                has_audio = True
+            except Exception as synth_err:
+                print(f"[Briefing] Failed on-demand audio synthesis for {doc_id}: {synth_err}")
+
+        if has_audio:
+            with contextlib.suppress(Exception):
+                briefing_item["audio_url"] = generate_briefing_sas_url(doc_id)
+        return briefing_item
+
+    existing = await asyncio.to_thread(get_briefing_interaction_cosmos, doc_id)
+    if existing and existing.get("status") == "completed":
+        return await _ensure_briefing_audio(existing)
+
+    if wait > 0:
+        event = _briefing_events.setdefault(doc_id, asyncio.Event())
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(event.wait(), timeout=min(wait, 30))
+
+        briefing = await asyncio.to_thread(get_briefing_interaction_cosmos, doc_id)
+        if briefing and briefing.get("status") == "completed":
+            return await _ensure_briefing_audio(briefing)
+
+    doc = await asyncio.to_thread(get_document, doc_id)
+    if not doc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
+
+    return JSONResponse(
+        status_code=status.HTTP_202_ACCEPTED,
+        content={"status": "analyzing", "document_id": doc_id},
+    )
 
 
 @app.post("/api/documents/upload")
