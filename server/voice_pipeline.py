@@ -12,11 +12,13 @@ Orchestrates Pipecat's streaming pipeline:
 See docs/architecture/voice-pipeline.md for full specification.
 """
 
+import asyncio
+import contextlib
 import json
 import re
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 
 from fastapi import WebSocket
 from loguru import logger
@@ -79,10 +81,10 @@ class ControlMessageProcessor(FrameProcessor):
     """
     Handles bidirectional control events from the mobile client:
     - SET_READING_POSITION: Dynamically updates active page context & RAG system prompt.
-    - INTERRUPT: Pushes InterruptionWorkerFrame upstream to cancel ongoing speech generation.
+    - INTERRUPT: Instantly broadcasts InterruptionFrame to cancel active speech/generation.
     """
 
-    def __init__(self, on_page_change: Callable[[int], None]):
+    def __init__(self, on_page_change: Callable[[int], Awaitable[None]]):
         super().__init__()
         self._on_page_change = on_page_change
 
@@ -96,7 +98,7 @@ class ControlMessageProcessor(FrameProcessor):
                 if msg_type == "SET_READING_POSITION":
                     page = msg.get("page")
                     if isinstance(page, int) and page > 0:
-                        self._on_page_change(page)
+                        await self._on_page_change(page)
                     return
                 if msg_type == "INTERRUPT":
                     logger.info("[VoiceSession] Client requested interruption.")
@@ -156,14 +158,15 @@ async def run_voice_session(websocket: WebSocket, doc_id: str, initial_page: int
     """
     await websocket.accept()
 
-    # 1. Fetch document context from Cosmos DB
-    doc = get_document_cosmos(doc_id)
+    # 1. Fetch document context from Cosmos DB (non-blocking threadpool read)
+    doc = await asyncio.to_thread(get_document_cosmos, doc_id)
     if not doc:
         logger.warning(f"[VoiceSession] Document {doc_id} not found in Cosmos DB.")
-        await websocket.send_text(
-            json.dumps({"type": "ERROR", "message": f"Document {doc_id} not found"})
-        )
-        await websocket.close()
+        with contextlib.suppress(Exception):
+            await websocket.send_text(
+                json.dumps({"type": "ERROR", "message": f"Document {doc_id} not found"})
+            )
+            await websocket.close()
         return
 
     title = doc.get("title", doc.get("name", "Document"))
@@ -173,8 +176,10 @@ async def run_voice_session(websocket: WebSocket, doc_id: str, initial_page: int
 
     logger.info(f"[VoiceSession] Connected: doc_id={doc_id}, title='{title}', pages={page_count}")
 
-    # 2. Build initial RAG context & VAD analyzer
-    doc_text = retrieve_relevant_document_text(doc_id, page_count, current_reading_page)
+    # 2. Build initial RAG context (non-blocking) & VAD analyzer
+    doc_text = await asyncio.to_thread(
+        retrieve_relevant_document_text, doc_id, page_count, current_reading_page
+    )
     reading_hint = f"User is currently reading: Page {current_reading_page} of {page_count}."
     system_content = SPEECH_SYSTEM_PROMPT.format(
         title=title,
@@ -192,14 +197,16 @@ async def run_voice_session(websocket: WebSocket, doc_id: str, initial_page: int
         user_params=LLMUserAggregatorParams(vad_analyzer=vad),
     )
 
-    # Dynamic reading position sync from client
-    def update_reading_page(new_page: int):
+    # Dynamic reading position sync from client (non-blocking)
+    async def update_reading_page(new_page: int):
         nonlocal current_reading_page
         current_reading_page = max(1, min(new_page, page_count))
         logger.info(
             f"[VoiceSession] Reading position synced to Page {current_reading_page}/{page_count}"
         )
-        new_doc_text = retrieve_relevant_document_text(doc_id, page_count, current_reading_page)
+        new_doc_text = await asyncio.to_thread(
+            retrieve_relevant_document_text, doc_id, page_count, current_reading_page
+        )
         new_hint = f"User is currently reading: Page {current_reading_page} of {page_count}."
         new_system_content = SPEECH_SYSTEM_PROMPT.format(
             title=title,
@@ -314,7 +321,8 @@ async def run_voice_session(websocket: WebSocket, doc_id: str, initial_page: int
                 "created_at": now,
                 "updated_at": now,
             }
-            save_interaction_cosmos(record)
+            # Persist interaction to Cosmos DB asynchronously without blocking event loop
+            await asyncio.to_thread(save_interaction_cosmos, record)
         except Exception as err:
             logger.error(f"[VoiceSession] Failed to persist interaction: {err}")
 
@@ -358,6 +366,12 @@ async def run_voice_session(websocket: WebSocket, doc_id: str, initial_page: int
     runner = WorkerRunner(handle_sigint=False)
     await runner.add_workers(worker)
 
+    # 9. Clean transport disconnect listener to immediately stop runner and release resources
+    @transport.event_handler("on_client_disconnected")
+    async def on_client_disconnected(trans, ws):
+        logger.info(f"[VoiceSession] Client disconnected for doc_id={doc_id} -> stopping pipeline runner.")
+        await runner.cancel(reason="client disconnected")
+
     # Send initial session ready event to client
     await websocket.send_text(
         json.dumps(
@@ -373,9 +387,14 @@ async def run_voice_session(websocket: WebSocket, doc_id: str, initial_page: int
 
     try:
         await runner.run()
+    except asyncio.CancelledError:
+        logger.info(f"[VoiceSession] Session runner cancelled for doc_id={doc_id}")
     except Exception as e:
         logger.error(f"[VoiceSession] Pipeline execution error: {e}")
     finally:
         logger.info(f"[VoiceSession] Session ended for doc_id={doc_id}")
+        with contextlib.suppress(Exception):
+            await runner.cancel(reason="session ended")
         if websocket.client_state == WebSocketState.CONNECTED:
-            await websocket.close()
+            with contextlib.suppress(Exception):
+                await websocket.close()
