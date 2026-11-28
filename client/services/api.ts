@@ -213,3 +213,78 @@ export async function deleteDocumentApi(docId: string): Promise<boolean> {
     return false;
   }
 }
+
+export interface DocumentBriefing {
+  id: string;
+  document_id: string;
+  type: string;
+  status: "completed" | "analyzing" | "failed";
+  overview?: string;
+  spoken_briefing?: string;
+  ai_response_text?: string;
+  audio_url?: string;
+  key_takeaways?: Array<{ point: string; page?: number }>;
+  definitions?: Array<{ term: string; definition: string }>;
+  citations?: Array<{ page: number }>;
+}
+
+/**
+ * Fetches the executive briefing for a document.
+ * Supports server-side long polling up to waitSeconds (default 8s).
+ */
+export async function fetchDocumentBriefing(
+  docId: string,
+  waitSeconds: number = 8
+): Promise<DocumentBriefing | null> {
+  const baseUrl = getApiBaseUrl();
+  const endpoint = `${baseUrl}/api/documents/${encodeURIComponent(docId)}/briefing?wait=${waitSeconds}`;
+  console.log(`[API] Requesting executive briefing for ${docId} (wait=${waitSeconds}s)...`);
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), (waitSeconds + 4) * 1000);
+
+  try {
+    const res = await fetch(endpoint, {
+      method: "GET",
+      signal: controller.signal,
+      headers: {
+        Accept: "application/json",
+      },
+    });
+
+    clearTimeout(timeoutId);
+
+    if (res.status === 200) {
+      const data = (await res.json()) as DocumentBriefing;
+      data.spoken_briefing = data.spoken_briefing || data.ai_response_text;
+      console.log(`[API] Received completed briefing for ${docId}:`, data.overview?.slice(0, 60));
+      return data;
+    }
+
+    if (res.status === 202) {
+      console.log(`[API] Document ${docId} is still being analyzed by backend.`);
+      return {
+        id: `int_${docId}_briefing`,
+        document_id: docId,
+        type: "briefing",
+        status: "analyzing",
+      };
+    }
+
+    console.warn(`[API] Briefing endpoint returned HTTP ${res.status} for ${docId}`);
+    return null;
+  } catch (err: any) {
+    clearTimeout(timeoutId);
+    if (err?.name === "AbortError") {
+      console.log(`[API] Long poll timed out for ${docId}, server still processing.`);
+      return {
+        id: `int_${docId}_briefing`,
+        document_id: docId,
+        type: "briefing",
+        status: "analyzing",
+      };
+    }
+    console.warn(`[API] Failed to fetch briefing for ${docId}:`, err?.message ?? err);
+    return null;
+  }
+}

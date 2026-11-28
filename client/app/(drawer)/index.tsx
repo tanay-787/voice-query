@@ -10,7 +10,13 @@ import { EmptyCollectionState } from "@/components/blocks/empty-collection-v1";
 import { PdfCanvas, type PdfCanvasRef } from "@/components/organisms/pdf-canvas";
 import { VoicePill } from "@/components/organisms/voice-pill";
 import { SpokenAnswerCard } from "@/components/organisms/spoken-answer-card";
+import {
+  BriefingAnalyzingPill,
+  ExecutiveBriefingBar,
+  ExecutiveBriefingCard,
+} from "@/components/organisms/executive-briefing";
 import { useVoiceSession } from "@/hooks/use-voice-session";
+import { useDocumentBriefing } from "@/hooks/use-document-briefing";
 import { useOnboarding } from "@/context/onboarding-context";
 import { useTheme } from "@/context/theme-context";
 import { useDocumentStore } from "@/store/document-store";
@@ -41,6 +47,13 @@ export default function DocumentCanvasScreen() {
     (documents.length > 0 ? documents[0] : null);
 
   const targetDocId = activeDoc?.serverDocId || activeDoc?.id || null;
+  const [showBriefingCard, setShowBriefingCard] = React.useState<boolean>(false);
+
+  const briefing = useDocumentBriefing({
+    docId: targetDocId,
+    syncStatus: activeDoc?.syncStatus,
+  });
+
   const voiceSession = useVoiceSession({
     docId: targetDocId,
     currentPage: activeDoc?.currentPage ?? 1,
@@ -49,6 +62,15 @@ export default function DocumentCanvasScreen() {
       pdfCanvasRef.current?.setPage(citedPage);
     },
   });
+
+  // Automatically pause briefing playback if interactive real-time voice connects
+  React.useEffect(() => {
+    const isVoiceActive =
+      voiceSession.status === "connecting" || voiceSession.status === "connected";
+    if (isVoiceActive && briefing.isPlaying) {
+      briefing.pause();
+    }
+  }, [voiceSession.status, briefing.isPlaying, briefing]);
 
   const handlePickDocument = async () => {
     try {
@@ -93,6 +115,17 @@ export default function DocumentCanvasScreen() {
       activeDoc.name,
       activeDoc.pageCount > 0 ? `Page ${activeDoc.currentPage} of ${activeDoc.pageCount}` : undefined,
       [
+        ...(briefing.briefing
+          ? [
+              {
+                text: "✦ Executive Briefing",
+                onPress: () => {
+                  briefing.reopen();
+                  setShowBriefingCard(true);
+                },
+              },
+            ]
+          : []),
         {
           text: "Import New Document",
           onPress: handlePickDocument,
@@ -114,6 +147,9 @@ export default function DocumentCanvasScreen() {
       ]
     );
   };
+
+  const isVoiceActive =
+    voiceSession.status === "connecting" || voiceSession.status === "connected";
 
   return (
     <View style={[styles.container, { backgroundColor: theme.background }]}>
@@ -221,11 +257,12 @@ export default function DocumentCanvasScreen() {
             }}
           />
 
-          {/* Bottom Floating Overlay Stack (Answer Card + Voice Pill) */}
+          {/* Bottom Floating Overlay Stack (Answer Card / Briefing Card + Voice Pill / Briefing Bar) */}
           <View
             pointerEvents="box-none"
             style={[styles.bottomOverlayStack, { bottom: insets.bottom + 14 }]}
           >
+            {/* Spoken Answer Card from interactive Q&A */}
             {voiceSession.assistantResponse && (
               <SpokenAnswerCard
                 answerText={voiceSession.assistantResponse}
@@ -241,15 +278,44 @@ export default function DocumentCanvasScreen() {
               />
             )}
 
-            <VoicePill
-              status={voiceSession.status}
-              lastTranscript={
-                voiceSession.assistantResponse ? null : voiceSession.userTranscript
-              }
-              isSpeaking={voiceSession.isSpeaking}
-              onToggle={voiceSession.toggle}
-              onInterrupt={voiceSession.interrupt}
-            />
+            {/* Executive Briefing Card (Summary & Key Takeaways) */}
+            {!isVoiceActive &&
+              briefing.status === "ready" &&
+              showBriefingCard &&
+              briefing.briefing && (
+                <ExecutiveBriefingCard
+                  briefing={briefing.briefing}
+                  currentPage={activeDoc.currentPage}
+                  onNavigatePage={(page) => {
+                    console.log(`[DocumentCanvasScreen] Navigating from briefing to Page ${page}`);
+                    pdfCanvasRef.current?.setPage(page);
+                  }}
+                  onClose={() => setShowBriefingCard(false)}
+                />
+              )}
+
+            {/* 3-Act Native State Machine: Analyzing Pill -> Briefing Bar -> Voice Pill */}
+            {!isVoiceActive && briefing.status === "analyzing" ? (
+              <BriefingAnalyzingPill />
+            ) : !isVoiceActive && briefing.status === "ready" ? (
+              <ExecutiveBriefingBar
+                isPlaying={briefing.isPlaying}
+                isSummaryOpen={showBriefingCard}
+                onTogglePlay={briefing.togglePlay}
+                onDismiss={briefing.dismiss}
+                onToggleSummary={() => setShowBriefingCard((prev) => !prev)}
+              />
+            ) : (
+              <VoicePill
+                status={voiceSession.status}
+                lastTranscript={
+                  voiceSession.assistantResponse ? null : voiceSession.userTranscript
+                }
+                isSpeaking={voiceSession.isSpeaking}
+                onToggle={voiceSession.toggle}
+                onInterrupt={voiceSession.interrupt}
+              />
+            )}
           </View>
         </View>
       ) : (
