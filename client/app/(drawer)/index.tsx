@@ -201,18 +201,7 @@ export default function DocumentCanvasScreen() {
               weight="regular"
             />
           </Pressable>
-        ) : (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Reset Onboarding"
-            style={styles.debugButton}
-            onPress={resetOnboarding}
-          >
-            <Text style={[styles.debugButtonText, { color: theme.textTertiary }]}>
-              Reset Onboarding
-            </Text>
-          </Pressable>
-        )}
+        ) : null}
       </View>
 
       {/* Main Content: Native Canvas vs Empty State */}
