@@ -143,11 +143,11 @@ export async function uploadPdfDocument(
   );
 
   const controller = new AbortController();
-  // Document extraction and AI briefing can take up to ~30s on cold starts
+  // PDF extraction, Azure Blob upload, AI briefing generation, and Cosmos DB writes can take 30-90s on multi-page papers
   const timeoutId = setTimeout(() => {
     controller.abort();
-    console.warn(`[API] Upload timed out after 30s for document ${canonicalId}`);
-  }, 30000);
+    console.warn(`[API] Upload timed out after 120s for document ${canonicalId}`);
+  }, 120000);
 
   try {
     const result = await file.upload(uploadUrl, {
