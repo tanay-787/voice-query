@@ -28,7 +28,6 @@ from pipecat.frames.frames import (
     Frame,
     InputTransportMessageFrame,
     InterruptionFrame,
-    InterruptionWorkerFrame,
     LLMFullResponseEndFrame,
     OutputTransportMessageFrame,
     TTSStartedFrame,
@@ -101,7 +100,7 @@ class ControlMessageProcessor(FrameProcessor):
                     return
                 if msg_type == "INTERRUPT":
                     logger.info("[VoiceSession] Client requested interruption.")
-                    await self.push_frame(InterruptionWorkerFrame(), FrameDirection.UPSTREAM)
+                    await self.broadcast_interruption()
                     return
 
         await self.push_frame(frame, direction)
@@ -170,6 +169,7 @@ async def run_voice_session(websocket: WebSocket, doc_id: str, initial_page: int
     title = doc.get("title", doc.get("name", "Document"))
     page_count = doc.get("page_count", 1)
     current_reading_page = max(1, min(initial_page, page_count))
+    structure_index = doc.get("structure_index", f"Pages 1 to {page_count}")
 
     logger.info(f"[VoiceSession] Connected: doc_id={doc_id}, title='{title}', pages={page_count}")
 
@@ -181,6 +181,7 @@ async def run_voice_session(websocket: WebSocket, doc_id: str, initial_page: int
         page_count=page_count,
         primary_page=current_reading_page,
         reading_position_hint=reading_hint,
+        structure_index=structure_index,
         document_text=doc_text,
     )
 
@@ -205,6 +206,7 @@ async def run_voice_session(websocket: WebSocket, doc_id: str, initial_page: int
             page_count=page_count,
             primary_page=current_reading_page,
             reading_position_hint=new_hint,
+            structure_index=structure_index,
             document_text=new_doc_text,
         )
         if (
@@ -241,12 +243,17 @@ async def run_voice_session(websocket: WebSocket, doc_id: str, initial_page: int
     llm = OpenAILLMService(
         api_key=config.AZURE_AI_KEY,
         base_url=config.AZURE_AI_ENDPOINT,
-        settings=OpenAILLMService.Settings(model=config.AZURE_AI_MODEL),
+        settings=OpenAILLMService.Settings(
+            model=config.AZURE_AI_MODEL,
+            max_tokens=180,
+            temperature=0.3,
+        ),
     )
 
     tts = AzureTTSService(
         api_key=config.AZURE_SPEECH_KEY,
         region=config.AZURE_SPEECH_REGION,
+        sample_rate=16000,
         settings=AzureTTSService.Settings(voice="en-US-JennyNeural"),
     )
 
@@ -259,18 +266,6 @@ async def run_voice_session(websocket: WebSocket, doc_id: str, initial_page: int
         logger.info(
             f"[VoiceSession] Citation detected: Page {page_num} -> navigating client viewer."
         )
-        try:
-            await websocket.send_text(
-                json.dumps(
-                    {
-                        "type": "NAVIGATE_PAGE",
-                        "page": page_num,
-                        "primary": True,
-                    }
-                )
-            )
-        except Exception as err:
-            logger.warning(f"[VoiceSession] Failed to send NAVIGATE_PAGE directly: {err}")
 
     citation_splitter = CitationSplitterProcessor(on_citation=on_citation_detected)
 
@@ -294,10 +289,10 @@ async def run_voice_session(websocket: WebSocket, doc_id: str, initial_page: int
                 r"^\[(?:PAGE|PRIMARY_PAGE):?\s*\d+\]\s*", "", completion.strip(), flags=re.IGNORECASE
             )
 
-            # Send assistant transcription to client for the Spoken Answer Card
-            await websocket.send_text(
-                json.dumps(
-                    {
+            # Send assistant transcription to client for the Spoken Answer Card via Pipecat transport queue
+            await transport.output().send_message(
+                OutputTransportMessageFrame(
+                    message={
                         "type": "TRANSCRIPTION",
                         "role": "assistant",
                         "text": clean_text,
@@ -323,7 +318,20 @@ async def run_voice_session(websocket: WebSocket, doc_id: str, initial_page: int
         except Exception as err:
             logger.error(f"[VoiceSession] Failed to persist interaction: {err}")
 
-    # 7. Assemble Pipeline
+    # 7. Conversational history pruner to keep context window lean and fast
+    @context_aggregator.assistant().event_handler("on_assistant_turn_stopped")
+    async def on_assistant_turn_stopped(agg, message):
+        # Prune conversation history to prevent unbounded token accumulation.
+        # Preserve system prompt at messages[0] and keep the last 6 messages (3 conversational turns).
+        if len(context.messages) > 7:
+            system_msg = context.messages[0]
+            recent_msgs = context.messages[-6:]
+            context.set_messages([system_msg, *recent_msgs])
+            logger.info(
+                f"[VoiceSession] Pruned context history: kept system prompt + last {len(recent_msgs)} messages."
+            )
+
+    # 8. Assemble Pipeline
     speech_notifier = SpeechBoundaryNotifier()
 
     pipeline = Pipeline(

@@ -6,7 +6,9 @@ import re
 import time
 
 import httpx
+import pymupdf as fitz
 from azure.ai.inference.models import SystemMessage, UserMessage
+from azure.core.exceptions import HttpResponseError
 from pypdf import PdfReader
 
 from config import AZURE_AI_MODEL
@@ -33,22 +35,44 @@ def calculate_sha256(file_bytes: bytes) -> str:
 
 
 def extract_pdf_pages(file_bytes: bytes) -> tuple[str, list[dict], int]:
-    """Extract page-by-page text from PDF file bytes."""
-    reader = PdfReader(io.BytesIO(file_bytes))
-    page_count = len(reader.pages)
-    pages = []
-    full_text_parts = []
+    """
+    Extract page-by-page text with column-aware layout ordering using PyMuPDF (fitz).
+    Enables reading multi-column academic papers in correct reading order.
+    Falls back cleanly to pypdf if binary stream anomalies occur.
+    """
+    try:
+        doc = fitz.open(stream=file_bytes, filetype="pdf")
+        page_count = len(doc)
+        pages = []
+        full_text_parts = []
 
-    for i, page in enumerate(reader.pages):
-        page_num = i + 1
-        text = page.extract_text() or ""
-        # Clean excessive whitespace
-        cleaned = re.sub(r"[ \t]+", " ", text).strip()
-        pages.append({"page": page_num, "text": cleaned})
-        full_text_parts.append(f"--- [Page {page_num}] ---\n{cleaned}")
+        for i, page in enumerate(doc):
+            page_num = i + 1
+            # sort=True tells PyMuPDF to analyze block layout and preserve column reading order
+            text = page.get_text("text", sort=True) or ""
+            cleaned = re.sub(r"[ \t]+", " ", text).strip()
+            pages.append({"page": page_num, "text": cleaned})
+            full_text_parts.append(f"--- [Page {page_num}] ---\n{cleaned}")
 
-    full_text = "\n\n".join(full_text_parts)
-    return full_text, pages, page_count
+        doc.close()
+        full_text = "\n\n".join(full_text_parts)
+        return full_text, pages, page_count
+    except Exception as err:
+        print(f"[Extractor] PyMuPDF extraction failed, falling back to pypdf: {err}")
+        reader = PdfReader(io.BytesIO(file_bytes))
+        page_count = len(reader.pages)
+        pages = []
+        full_text_parts = []
+
+        for i, page in enumerate(reader.pages):
+            page_num = i + 1
+            text = page.extract_text() or ""
+            cleaned = re.sub(r"[ \t]+", " ", text).strip()
+            pages.append({"page": page_num, "text": cleaned})
+            full_text_parts.append(f"--- [Page {page_num}] ---\n{cleaned}")
+
+        full_text = "\n\n".join(full_text_parts)
+        return full_text, pages, page_count
 
 
 def extract_url_content(url: str) -> tuple[str, str]:
@@ -102,26 +126,120 @@ Respond strictly with valid JSON conforming to this schema:
 """
 
 
+def generate_document_structure_index(pages: list[dict], max_pages: int = 40) -> str:
+    """
+    Builds a lightweight structural index of the document (headings/topics per page).
+    Gives the voice LLM global visibility across all pages without bloating prompt tokens.
+    """
+    entries = []
+    for p in pages[:max_pages]:
+        p_num = p.get("page", 1)
+        raw_text = p.get("text", "")
+        # Extract prominent lines (e.g. section titles or opening phrase)
+        lines = [line.strip() for line in raw_text.split("\n") if 4 <= len(line.strip()) <= 90]
+        clean_lines = [
+            line_item for line_item in lines
+            if not re.match(r"^\d+$", line_item) and not line_item.startswith("http")
+        ]
+        sample = "; ".join(clean_lines[:2]) if clean_lines else "Content page"
+        entries.append(f"Page {p_num}: {sample[:100]}")
+
+    return "\n".join(entries)
+
+
+def distill_document_for_briefing(document_text: str, max_chars: int = 12000) -> str:
+    """
+    Distills document text to fit safely within token rate limits.
+    Extracts the introduction/abstract (first 70%) and conclusion (last 30%).
+    """
+    if len(document_text) <= max_chars:
+        return document_text
+
+    head_chars = int(max_chars * 0.70)
+    tail_chars = max_chars - head_chars
+
+    head = document_text[:head_chars]
+    tail = document_text[-tail_chars:]
+    return f"{head}\n\n[... content omitted for executive briefing ...]\n\n{tail}"
+
+
+def build_fallback_briefing(title_hint: str, document_text: str) -> dict:
+    """
+    Constructs a deterministic, graceful briefing if AI Foundry is rate-limited.
+    Ensures document ingestion and PDF reading never fail due to transient LLM limits.
+    """
+    clean_title = (
+        title_hint.replace(".pdf", "")
+        .replace("_", " ")
+        .replace("-", " ")
+        .strip()
+        .title()
+    )
+    paragraphs = [p.strip() for p in document_text.split("\n\n") if len(p.strip()) > 40]
+    first_para = paragraphs[0] if paragraphs else "Uploaded document ready for reading."
+    overview = first_para[:280].strip() + ("..." if len(first_para) > 280 else "")
+
+    return {
+        "title": clean_title,
+        "overview": overview,
+        "spoken_briefing": (
+            f"I've loaded {clean_title} and indexed its pages into your library. "
+            "You can ask me questions about any part of the document, and I will navigate directly to the relevant citations."
+        ),
+        "key_takeaways": [
+            {"point": f"Document '{clean_title}' successfully indexed for spoken query.", "page": 1}
+        ],
+        "definitions": [],
+    }
+
+
 def generate_document_briefing(title_hint: str, document_text: str) -> dict:
     client = get_azure_client()
-    preview = document_text[:40000]
 
-    prompt = f"Document Title Hint: {title_hint}\n\nDocument Content:\n{preview}"
+    # Retry loop with progressively smaller token budgets and backoff
+    attempts = [12000, 6000]
+    for attempt_idx, budget in enumerate(attempts):
+        preview = distill_document_for_briefing(document_text, max_chars=budget)
+        prompt = f"Document Title Hint: {title_hint}\n\nDocument Content:\n{preview}"
 
-    response = client.complete(
-        messages=[SystemMessage(content=BRIEFING_SYSTEM_PROMPT), UserMessage(content=prompt)],
-        model=AZURE_AI_MODEL,
-        temperature=0.3,
-    )
+        try:
+            response = client.complete(
+                messages=[
+                    SystemMessage(content=BRIEFING_SYSTEM_PROMPT),
+                    UserMessage(content=prompt),
+                ],
+                model=AZURE_AI_MODEL,
+                temperature=0.3,
+            )
 
-    raw_json = response.choices[0].message.content
-    try:
-        return json.loads(raw_json)
-    except Exception:
-        match = re.search(r"\{.*\}", raw_json, re.DOTALL)
-        if match:
-            return json.loads(match.group(0))
-        raise
+            raw_json = response.choices[0].message.content
+            try:
+                return json.loads(raw_json)
+            except Exception:
+                match = re.search(r"\{.*\}", raw_json, re.DOTALL)
+                if match:
+                    return json.loads(match.group(0))
+                raise
+
+        except HttpResponseError as err:
+            is_rate_limit = getattr(err, "status_code", None) == 429 or "rate_limit" in str(err).lower()
+            if is_rate_limit:
+                wait_time = (attempt_idx + 1) * 3
+                print(
+                    f"[Briefing] Azure AI rate limited (attempt {attempt_idx + 1}/{len(attempts)}). "
+                    f"Backing off for {wait_time}s..."
+                )
+                time.sleep(wait_time)
+                continue
+            print(f"[Briefing] Azure AI HTTP error: {err}")
+            break
+        except Exception as e:
+            print(f"[Briefing] Unexpected error generating briefing: {e}")
+            break
+
+    # If all attempts exhausted or rate-limited, synthesize a clean fallback briefing
+    print(f"[Briefing] Falling back to deterministic briefing for '{title_hint}'")
+    return build_fallback_briefing(title_hint, document_text)
 
 
 def save_document_and_pages(
@@ -141,8 +259,9 @@ def save_document_and_pages(
     and initial briefing to `interactions` container.
     """
     now = time.time()
+    structure_index = generate_document_structure_index(pages) if pages else ""
 
-    # 1. Save document metadata in 'processing' status
+    # 1. Save document metadata in 'ready' status
     doc_meta = {
         "id": doc_id,
         "name": briefing.get("title", title),
@@ -151,7 +270,8 @@ def save_document_and_pages(
         "blob_url": blob_url,
         "size": file_size,
         "page_count": page_count,
-        "status": "processing",
+        "structure_index": structure_index,
+        "status": "ready",
         "created_at": now,
         "updated_at": now,
     }

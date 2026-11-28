@@ -2,8 +2,10 @@ import re
 from collections.abc import Awaitable, Callable
 
 from pipecat.frames.frames import (
+    CancelFrame,
     EndFrame,
     Frame,
+    InterruptionFrame,
     LLMFullResponseEndFrame,
     SystemFrame,
     TextFrame,
@@ -121,6 +123,11 @@ class CitationSplitterProcessor(FrameProcessor):
                 clean_text = self._pattern.sub("", self._buffer).strip()
                 self._buffer = ""
                 await self._flush_clean_text(clean_text, direction)
+            self.reset()
+            await self.push_frame(frame, direction)
+            return
+
+        elif isinstance(frame, (InterruptionFrame, CancelFrame)):
             self.reset()
             await self.push_frame(frame, direction)
             return

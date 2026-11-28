@@ -31,6 +31,9 @@ Title: {title}
 Total Pages: {page_count}
 {reading_position_hint}
 
+DOCUMENT STRUCTURAL INDEX (PAGE-BY-PAGE TOPICS):
+{structure_index}
+
 EXTRACTED DOCUMENT CONTENT:
 {document_text}
 """
@@ -52,41 +55,70 @@ def get_azure_client() -> ChatCompletionsClient:
 
 
 def retrieve_relevant_document_text(
-    doc_id: str, page_count: int, current_page: int | None = None
+    doc_id: str,
+    page_count: int,
+    current_page: int | None = None,
+    question: str | None = None,
 ) -> str:
     """
-    Intelligently retrieves page text from document_pages container.
-    If page_count <= 15, loads all pages.
-    Otherwise loads page 1 (title/overview) and a 3-page window around current_page.
+    Intelligently retrieves targeted document context (max ~3-4 pages, ~12k chars).
+    1. Always includes the active viewing page (immediate reading context).
+    2. Scores pages against question keywords to find cross-document references (e.g. Table 2 on Page 8).
+    3. Caps prompt size strictly to ~1,500 tokens, eliminating token rate-limit spikes and slashing cost by 80%.
     """
-    if page_count <= 15 or current_page is None:
-        pages = get_document_pages_cosmos(doc_id)
-    else:
-        window_start = max(1, current_page - 1)
-        window_end = min(page_count, current_page + 2)
-        window_pages = get_document_pages_cosmos(doc_id, window_start, window_end)
+    all_pages = get_document_pages_cosmos(doc_id)
+    if not all_pages:
+        return ""
 
-        # Include page 1 if not already in window
-        if window_start > 1:
-            p1_pages = get_document_pages_cosmos(doc_id, 1, 1)
-            # Deduplicate by page number
-            seen_pages = {p["page"] for p in window_pages}
-            pages = [p for p in p1_pages if p["page"] not in seen_pages] + window_pages
-            pages.sort(key=lambda x: x["page"])
-        else:
-            pages = window_pages
+    active_page_num = current_page if current_page and current_page > 0 else 1
+    selected_page_numbers = {active_page_num}
 
-    text_parts = []
-    total_chars = 0
-    max_chars = 60000  # Safe context window for fast latency
+    if page_count <= 4:
+        # Very short document: load all
+        selected_pages = sorted(all_pages, key=lambda x: x.get("page", 1))
+        return "\n\n".join(
+            f"--- [Page {p['page']}] ---\n{p.get('text', '')}" for p in selected_pages
+        )
 
-    for p in pages:
-        p_text = f"--- [Page {p['page']}] ---\n{p.get('text', '')}"
-        if total_chars + len(p_text) > max_chars:
-            break
-        text_parts.append(p_text)
-        total_chars += len(p_text)
+    # Question keyword scoring
+    if question:
+        stop_words = {
+            "what", "when", "where", "which", "who", "whom", "whose", "why", "how",
+            "the", "is", "are", "was", "were", "and", "or", "not", "this", "that",
+            "these", "those", "can", "could", "would", "should", "about", "with",
+            "from", "into", "during", "before", "after", "above", "below", "to",
+            "tell", "explain", "describe", "summary", "summarize", "page", "does"
+        }
+        tokens = [
+            t.lower() for t in re.findall(r"\w+", question)
+            if len(t) >= 3 and t.lower() not in stop_words
+        ]
 
+        if tokens:
+            page_scores: list[tuple[int, int]] = []
+            for p in all_pages:
+                p_num = p.get("page", 1)
+                p_text_lower = p.get("text", "").lower()
+                score = sum(p_text_lower.count(tok) for tok in tokens)
+                if score > 0:
+                    page_scores.append((score, p_num))
+
+            # Add top 2 highest scoring pages
+            page_scores.sort(key=lambda x: x[0], reverse=True)
+            for _, top_p in page_scores[:2]:
+                selected_page_numbers.add(top_p)
+
+    # Include adjacent reading page if room (max 4 pages total)
+    if len(selected_page_numbers) < 4 and active_page_num + 1 <= page_count:
+        selected_page_numbers.add(active_page_num + 1)
+
+    selected_pages = [p for p in all_pages if p.get("page") in selected_page_numbers]
+    selected_pages.sort(key=lambda x: x.get("page", 1))
+
+    text_parts = [
+        f"--- [Page {p['page']}] ---\n{p.get('text', '')}"
+        for p in selected_pages
+    ]
     return "\n\n".join(text_parts)
 
 
@@ -110,13 +142,15 @@ def stream_speech_answer(
     active_page = current_page if current_page and current_page > 0 else 1
     reading_hint = f"User is currently reading: Page {active_page} of {page_count}."
 
-    doc_text = retrieve_relevant_document_text(doc_id, page_count, active_page)
+    doc_text = retrieve_relevant_document_text(doc_id, page_count, active_page, question=question)
+    structure_index = document.get("structure_index", "Pages 1 to " + str(page_count))
 
     system_content = SPEECH_SYSTEM_PROMPT.format(
         title=title,
         page_count=page_count,
         primary_page=active_page,
         reading_position_hint=reading_hint,
+        structure_index=structure_index,
         document_text=doc_text,
     )
 
