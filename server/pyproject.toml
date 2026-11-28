@@ -11,6 +11,7 @@ dependencies = [
     "fastapi>=0.115.0",
     "httpx>=0.28.0",
     "pipecat-ai[azure,websocket]>=1.14.0",
+    "pymupdf>=2.2",
     "pypdf>=5.0.0",
     "python-multipart>=0.0.12",
     "uvicorn[standard]>=0.30.0",
