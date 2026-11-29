@@ -148,6 +148,33 @@ export default function DocumentCanvasScreen() {
     );
   };
 
+  const sendReadingPosition = voiceSession.sendReadingPosition;
+  const activeDocSnapshotRef = useRef<{ id: string; currentPage: number } | null>(null);
+  activeDocSnapshotRef.current = activeDoc
+    ? { id: activeDoc.id, currentPage: activeDoc.currentPage }
+    : null;
+
+  const handlePdfLoadComplete = React.useCallback(
+    (total: number) => {
+      const snap = activeDocSnapshotRef.current;
+      if (snap) {
+        updatePageProgress(snap.id, snap.currentPage, total);
+      }
+    },
+    [updatePageProgress]
+  );
+
+  const handlePdfPageChange = React.useCallback(
+    (page: number, total: number) => {
+      const snap = activeDocSnapshotRef.current;
+      if (snap) {
+        updatePageProgress(snap.id, page, total);
+      }
+      sendReadingPosition(page);
+    },
+    [updatePageProgress, sendReadingPosition]
+  );
+
   const isVoiceActive =
     voiceSession.status === "connecting" || voiceSession.status === "connected";
 
@@ -248,13 +275,8 @@ export default function DocumentCanvasScreen() {
             key={activeDoc.id}
             sourceUri={activeDoc.uri}
             initialPage={activeDoc.currentPage}
-            onLoadComplete={(total) => {
-              updatePageProgress(activeDoc.id, activeDoc.currentPage, total);
-            }}
-            onPageChange={(page, total) => {
-              updatePageProgress(activeDoc.id, page, total);
-              voiceSession.sendReadingPosition(page);
-            }}
+            onLoadComplete={handlePdfLoadComplete}
+            onPageChange={handlePdfPageChange}
           />
 
           {/* Bottom Floating Overlay Stack (Answer Card / Briefing Card + Voice Pill / Briefing Bar) */}

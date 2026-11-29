@@ -38,6 +38,16 @@ interface DocumentStore {
 }
 
 let initPromise: Promise<void> | null = null;
+const PROGRESS_PERSIST_DEBOUNCE_MS = 350;
+const progressPersistTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function clearProgressPersistTimer(id: string) {
+  const existing = progressPersistTimers.get(id);
+  if (existing !== undefined) {
+    clearTimeout(existing);
+    progressPersistTimers.delete(id);
+  }
+}
 
 export const useDocumentStore = create<DocumentStore>((set, get) => ({
   documents: [],
@@ -205,27 +215,45 @@ export const useDocumentStore = create<DocumentStore>((set, get) => ({
   },
 
   updatePageProgress: (id: string, page: number, totalPages?: number) => {
+    const currentDoc = get().documents.find((doc) => doc.id === id);
+    if (!currentDoc) return;
+
+    const nextPageCount =
+      totalPages !== undefined && totalPages > 0
+        ? totalPages
+        : currentDoc.pageCount;
+
+    if (
+      currentDoc.currentPage === page &&
+      currentDoc.pageCount === nextPageCount
+    ) {
+      return;
+    }
+
     set((state) => ({
       documents: state.documents.map((doc) => {
         if (doc.id !== id) return doc;
         return {
           ...doc,
           currentPage: page,
-          pageCount:
-            totalPages !== undefined && totalPages > 0
-              ? totalPages
-              : doc.pageCount,
+          pageCount: nextPageCount,
         };
       }),
     }));
 
-    // Async persist to SQLite
-    repoUpdateProgress(id, page, totalPages).catch((err) =>
-      console.warn("[DocumentStore] Failed to persist progress:", err)
-    );
+    // Debounce SQLite persistence so rapid page boundaries during scroll flings don't queue writes
+    clearProgressPersistTimer(id);
+    const timer = setTimeout(() => {
+      progressPersistTimers.delete(id);
+      repoUpdateProgress(id, page, totalPages).catch((err) =>
+        console.warn("[DocumentStore] Failed to persist progress:", err)
+      );
+    }, PROGRESS_PERSIST_DEBOUNCE_MS);
+    progressPersistTimers.set(id, timer);
   },
 
   deleteDocument: async (id: string) => {
+    clearProgressPersistTimer(id);
     const docToDelete = get().documents.find((d) => d.id === id);
     if (docToDelete) {
       try {

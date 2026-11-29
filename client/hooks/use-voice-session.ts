@@ -69,6 +69,8 @@ export function useVoiceSession({
   }, []);
 
   const clientRef = useRef<VoiceSessionClient | null>(null);
+  const currentPageRef = useRef<number>(currentPage);
+  currentPageRef.current = currentPage;
   const onCitationNavigateRef = useRef(onCitationNavigate);
   onCitationNavigateRef.current = onCitationNavigate;
 
@@ -211,7 +213,7 @@ export function useVoiceSession({
       clientRef.current.disconnect();
     }
 
-    const client = new VoiceSessionClient(docId, currentPage, {
+    const client = new VoiceSessionClient(docId, currentPageRef.current, {
       onStatusChange: (newStatus) => {
         setStatus(newStatus);
         if (newStatus !== "connected") {
@@ -289,7 +291,7 @@ export function useVoiceSession({
 
     clientRef.current = client;
     client.connect();
-  }, [docId, currentPage, setIsSpeakingSync, startRecording, stopRecording]);
+  }, [docId, setIsSpeakingSync, startRecording, stopRecording]);
 
   const disconnect = useCallback(() => {
     if (rearmTimerRef.current) {
