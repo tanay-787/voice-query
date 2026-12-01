@@ -5,6 +5,7 @@ import {
   View,
   type StyleProp,
   type TextStyle,
+  type ViewStyle,
 } from "react-native";
 import Animated, {
   Easing,
@@ -17,41 +18,28 @@ import Animated, {
 } from "react-native-reanimated";
 
 const GLYPH_SLOT_WIDTH = 18;
+const GLYPH_GAP = 6;
 const SWAP_DURATION_MS = 260;
 
-interface StatusSnapshot {
-  key: string;
-  label: string;
-  icon?: React.ReactNode;
-}
+export const STATUS_ICON_RESERVE_WIDTH = GLYPH_SLOT_WIDTH + GLYPH_GAP;
 
-interface DynamicStatusProps {
-  /**
-   * Key identifying the current state label (triggers smooth vertical cross-lift on change).
-   */
-  stateKey: string;
-  label: string;
-  icon?: React.ReactNode;
-  textStyle?: StyleProp<TextStyle>;
+interface SwapSnapshot<T> {
+  key: string;
+  payload: T;
 }
 
 /**
- * Smoothly cross-dissolves and lifts state labels in place (`+/-6px`, zero scale shimmer,
- * zero Reanimated exiting snapshot jumps) pinned strictly to the right edge of the Wing.
+ * Shared vertical cross-lift transition (`+/-6px`, zero scale shimmer, zero exiting snapshot jump)
+ * keyed strictly by `itemKey` so visual updates inside the same key stay motionless.
  */
-export const DynamicStatus: React.FC<DynamicStatusProps> = ({
-  stateKey,
-  label,
-  icon,
-  textStyle,
-}) => {
+function useCrossLiftSwap<T>(itemKey: string, payload: T) {
   const reducedMotion = useReducedMotion();
 
   const [pair, setPair] = useState<{
-    curr: StatusSnapshot;
-    prev: StatusSnapshot | null;
+    curr: SwapSnapshot<T>;
+    prev: SwapSnapshot<T> | null;
   }>({
-    curr: { key: stateKey, label, icon },
+    curr: { key: itemKey, payload },
     prev: null,
   });
 
@@ -67,7 +55,7 @@ export const DynamicStatus: React.FC<DynamicStatusProps> = ({
   }, []);
 
   useLayoutEffect(() => {
-    if (pair.curr.key === stateKey) {
+    if (pair.curr.key === itemKey) {
       return;
     }
 
@@ -79,7 +67,7 @@ export const DynamicStatus: React.FC<DynamicStatusProps> = ({
     if (reducedMotion) {
       swapSV.value = 1;
       setPair({
-        curr: { key: stateKey, label, icon },
+        curr: { key: itemKey, payload },
         prev: null,
       });
       return;
@@ -88,7 +76,7 @@ export const DynamicStatus: React.FC<DynamicStatusProps> = ({
     const previousSnapshot = pair.curr;
     swapSV.value = 0;
     setPair({
-      curr: { key: stateKey, label, icon },
+      curr: { key: itemKey, payload },
       prev: previousSnapshot,
     });
 
@@ -99,14 +87,14 @@ export const DynamicStatus: React.FC<DynamicStatusProps> = ({
 
     clearPrevTimerRef.current = setTimeout(() => {
       setPair((current) =>
-        current.curr.key === stateKey ? { curr: current.curr, prev: null } : current
+        current.curr.key === itemKey ? { curr: current.curr, prev: null } : current
       );
     }, SWAP_DURATION_MS + 20);
-  }, [stateKey, label, icon, reducedMotion, pair.curr, swapSV]);
+  }, [itemKey, payload, reducedMotion, pair.curr, swapSV]);
 
-  // When stateKey hasn't changed (e.g. Briefing Playing -> Paused), keep live icon fresh
-  const activeSnapshot: StatusSnapshot =
-    pair.curr.key === stateKey ? { key: stateKey, label, icon } : pair.curr;
+  // Keep payload fresh when itemKey has not changed (e.g. theme change or continuous pulse)
+  const activePayload: T =
+    pair.curr.key === itemKey ? payload : pair.curr.payload;
 
   const prevStyle = useAnimatedStyle(() => ({
     opacity: interpolate(swapSV.value, [0, 0.55], [1, 0], Extrapolation.CLAMP),
@@ -136,11 +124,82 @@ export const DynamicStatus: React.FC<DynamicStatusProps> = ({
     ],
   }));
 
+  return {
+    activePayload,
+    prevPayload: pair.prev?.payload ?? null,
+    prevStyle,
+    currStyle,
+  };
+}
+
+interface DynamicStatusIconProps {
+  /**
+   * Key governing when the icon swaps (keep mode-scoped so cosmetic word rotation leaves icon at rest).
+   */
+  iconKey: string;
+  icon: React.ReactNode;
+  style?: StyleProp<ViewStyle>;
+}
+
+/**
+ * Leading status icon viewport positioned independently from label text swaps.
+ */
+export const DynamicStatusIcon: React.FC<DynamicStatusIconProps> = ({
+  iconKey,
+  icon,
+  style,
+}) => {
+  const { activePayload, prevPayload, prevStyle, currStyle } = useCrossLiftSwap(
+    iconKey,
+    icon
+  );
+
+  return (
+    <View style={[styles.iconRoot, style]} pointerEvents="none">
+      {prevPayload ? (
+        <Animated.View style={[styles.iconLayer, prevStyle]}>
+          {prevPayload}
+        </Animated.View>
+      ) : null}
+      <Animated.View style={[styles.iconLayer, currStyle]}>
+        {activePayload}
+      </Animated.View>
+    </View>
+  );
+};
+
+interface DynamicStatusProps {
+  /**
+   * Key identifying the current state label (triggers smooth vertical cross-lift on change).
+   */
+  stateKey: string;
+  label: string;
+  reserveLeadingWidth?: number;
+  textStyle?: StyleProp<TextStyle>;
+}
+
+/**
+ * Smoothly cross-dissolves and lifts state labels in place (`+/-6px`, zero scale shimmer)
+ * pinned strictly to the right edge of the Wing while reserving space for a steady left icon.
+ */
+export const DynamicStatus: React.FC<DynamicStatusProps> = ({
+  stateKey,
+  label,
+  reserveLeadingWidth = 0,
+  textStyle,
+}) => {
+  const { activePayload, prevPayload, prevStyle, currStyle } = useCrossLiftSwap(
+    stateKey,
+    label
+  );
+
   return (
     <View style={styles.root}>
       {/* Invisible sizer sets exact horizontal pill width without overlap */}
       <View style={styles.sizerGhost} pointerEvents="none" accessible={false}>
-        {icon ? <View style={styles.glyphBox} /> : null}
+        {reserveLeadingWidth > 0 ? (
+          <View style={{ width: reserveLeadingWidth }} />
+        ) : null}
         <Text style={textStyle} numberOfLines={1}>
           {label}
         </Text>
@@ -148,23 +207,17 @@ export const DynamicStatus: React.FC<DynamicStatusProps> = ({
 
       {/* Pinned right-aligned viewport so outgoing text never shifts left on width changes */}
       <View style={styles.viewport} pointerEvents="none">
-        {pair.prev ? (
+        {prevPayload ? (
           <Animated.View style={[styles.rowLayer, prevStyle]}>
-            {pair.prev.icon ? (
-              <View style={styles.glyphBox}>{pair.prev.icon}</View>
-            ) : null}
             <Text style={textStyle} numberOfLines={1}>
-              {pair.prev.label}
+              {prevPayload}
             </Text>
           </Animated.View>
         ) : null}
 
         <Animated.View style={[styles.rowLayer, currStyle]}>
-          {activeSnapshot.icon ? (
-            <View style={styles.glyphBox}>{activeSnapshot.icon}</View>
-          ) : null}
           <Text style={textStyle} numberOfLines={1}>
-            {activeSnapshot.label}
+            {activePayload}
           </Text>
         </Animated.View>
       </View>
@@ -183,7 +236,6 @@ const styles = StyleSheet.create({
     opacity: 0,
     flexDirection: "row",
     alignItems: "center",
-    gap: 6,
   },
   viewport: {
     position: "absolute",
@@ -200,11 +252,17 @@ const styles = StyleSheet.create({
     right: 0,
     flexDirection: "row",
     alignItems: "center",
-    gap: 6,
   },
-  glyphBox: {
+  iconRoot: {
     width: GLYPH_SLOT_WIDTH,
-    height: 20,
+    height: 30,
+    overflow: "hidden",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  iconLayer: {
+    position: "absolute",
+    inset: 0,
     alignItems: "center",
     justifyContent: "center",
   },

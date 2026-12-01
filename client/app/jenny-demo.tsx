@@ -12,6 +12,7 @@ import { router } from "expo-router";
 import { AppSymbol } from "@/components/primitives/app-symbol";
 import {
   JennyDock,
+  type JennyBriefingData,
   type JennyDockMode,
 } from "@/components/organisms/jenny-dock";
 import { useTheme } from "@/context/theme-context";
@@ -19,23 +20,51 @@ import { useTheme } from "@/context/theme-context";
 const ALL_MODES: Array<{ mode: JennyDockMode; label: string }> = [
   { mode: "idle", label: "Idle" },
   { mode: "analyzing", label: "Analyzing" },
+  { mode: "briefing_ready", label: "Ready (FAB)" },
   { mode: "briefing_playing", label: "Briefing" },
   { mode: "briefing_paused", label: "Paused" },
   { mode: "briefing_finished", label: "Finished" },
   { mode: "listening", label: "Listening" },
-  { mode: "understanding", label: "Understanding" },
-  { mode: "reviewing", label: "Reviewing" },
+  { mode: "reviewing", label: "Thinking…" },
   { mode: "speaking", label: "Speaking" },
 ];
+
+const MOCK_BRIEFING: JennyBriefingData = {
+  title: "Attention Is All You Need",
+  overview:
+    "Introduces the Transformer, replacing recurrence and convolutions with multi-head self-attention for parallel sequence modeling.",
+  key_takeaways: [
+    {
+      point:
+        "Sequential RNN bottlenecks preclude training parallelization across sequence lengths.",
+      page: 1,
+    },
+    {
+      point:
+        "Stacked encoder-decoder architecture built on self-attention and feed-forward sublayers.",
+      page: 3,
+    },
+    {
+      point:
+        "Scaled Dot-Product Attention scales query-key dot products by 1/√dₖ before softmax.",
+      page: 4,
+    },
+    {
+      point:
+        "Achieves 28.4 BLEU on WMT 2014 English-to-German and 41.8 BLEU on English-to-French.",
+      page: 8,
+    },
+  ],
+};
 
 export default function JennyDemoScreen() {
   const insets = useSafeAreaInsets();
   const { theme, isDark } = useTheme();
 
   const [mode, setMode] = useState<JennyDockMode>("idle");
-  const [hasBriefing, setHasBriefing] = useState<boolean>(true);
+  const [currentPage, setCurrentPage] = useState<number>(3);
   const [lastAction, setLastAction] = useState<string>(
-    "Tap the corner Hinge or pick a state below"
+    "Tap the bottom-right Jenny FAB or run ▶ Briefing Flow"
   );
 
   const timersRef = useRef<Array<ReturnType<typeof setTimeout>>>([]);
@@ -59,17 +88,21 @@ export default function JennyDemoScreen() {
 
   const runBriefingSimulation = () => {
     clearTimers();
-    setHasBriefing(true);
     setMode("analyzing");
-    setLastAction("Simulating: Analyzing (1.6s) → Briefing → Finished (stays open)");
+    setLastAction(
+      "Step 1: Analyzing → Step 2: [✦] peels UP from Jenny FAB → Step 3: Card morphs out of [✦]"
+    );
 
     timersRef.current.push(
       setTimeout(() => {
+        setMode("briefing_ready");
+      }, 1500),
+      setTimeout(() => {
         setMode("briefing_playing");
-      }, 1600),
+      }, 2700),
       setTimeout(() => {
         setMode("briefing_finished");
-      }, 4800)
+      }, 6000)
     );
   };
 
@@ -77,22 +110,19 @@ export default function JennyDemoScreen() {
     clearTimers();
     setMode("listening");
     setLastAction(
-      "Simulating: Listening → Understanding → Reviewing → Speaking → Listening"
+      "Simulating: Listening → [Thinking → Finding → Tracing → Reviewing] → Speaking → Listening"
     );
 
     timersRef.current.push(
       setTimeout(() => {
-        setMode("understanding");
+        setMode("reviewing");
       }, 1400),
       setTimeout(() => {
-        setMode("reviewing");
-      }, 2800),
-      setTimeout(() => {
         setMode("speaking");
-      }, 4200),
+      }, 5500),
       setTimeout(() => {
         setMode("listening");
-      }, 6400)
+      }, 7700)
     );
   };
 
@@ -100,7 +130,6 @@ export default function JennyDemoScreen() {
     clearTimers();
     const isInVoice =
       mode === "listening" ||
-      mode === "understanding" ||
       mode === "reviewing" ||
       mode === "speaking";
 
@@ -110,48 +139,44 @@ export default function JennyDemoScreen() {
       return;
     }
 
-    if (
-      mode === "briefing_playing" ||
-      mode === "briefing_paused" ||
-      mode === "briefing_finished"
-    ) {
-      setMode("listening");
-      setLastAction("Hinge tapped → Interrupted briefing directly into Listening");
-      return;
-    }
-
     setMode("listening");
-    setLastAction("Hinge tapped → Started Jenny voice (Listening)");
+    setLastAction("Jenny FAB tapped → Upper [✦] tucked away, started Listening");
+  };
+
+  const handleOpenBriefing = () => {
+    clearTimers();
+    setMode("briefing_playing");
+    setLastAction("Upper [✦] tapped → Card morphed out of [✦], Jenny FAB disabled");
   };
 
   const handleToggleBriefingPlay = () => {
     clearTimers();
     if (mode === "briefing_playing") {
       setMode("briefing_paused");
-      setLastAction("Wing tapped → Paused briefing");
+      setLastAction("Upper FAB tapped → Paused briefing");
     } else {
       setMode("briefing_playing");
-      setLastAction("Wing tapped → Resumed briefing");
+      setLastAction("Upper FAB tapped → Resumed briefing");
     }
   };
 
   const handleReplayBriefing = () => {
     clearTimers();
     setMode("briefing_playing");
-    setLastAction("Wing tapped → Replaying briefing");
+    setLastAction("Upper FAB tapped → Replaying briefing");
   };
 
   const handleCloseBriefing = () => {
     clearTimers();
-    setHasBriefing(false);
-    setMode("idle");
-    setLastAction("Wing Close (✕) tapped → Tucked back to corner Hinge");
+    setMode("briefing_ready");
+    setLastAction(
+      "Card closed → Melted back into upper [✦], Jenny FAB re-enabled"
+    );
   };
 
-  const handleRecallBriefing = () => {
-    clearTimers();
-    setMode("briefing_playing");
-    setLastAction("Recall (✦) tapped → Opened briefing");
+  const handleNavigatePage = (page: number) => {
+    setCurrentPage(page);
+    setLastAction(`Chip P. ${page} tapped → Navigated PDF canvas to Page ${page}`);
   };
 
   return (
@@ -194,7 +219,9 @@ export default function JennyDemoScreen() {
           Jenny Dock Lab
         </Text>
 
-        <View style={styles.headerSpacer} />
+        <Text style={[styles.pageBadge, { color: theme.textSecondary }]}>
+          Page {currentPage}
+        </Text>
       </View>
 
       {/* Scrollable Mock PDF Paper + Simulator Controls */}
@@ -202,7 +229,7 @@ export default function JennyDemoScreen() {
         style={styles.scroll}
         contentContainerStyle={[
           styles.scrollContent,
-          { paddingBottom: insets.bottom + 110 },
+          { paddingBottom: insets.bottom + 270 },
         ]}
       >
         {/* Sandbox Controls Card */}
@@ -258,21 +285,6 @@ export default function JennyDemoScreen() {
                 ▶ Voice Turn Flow
               </Text>
             </Pressable>
-
-            <Pressable
-              onPress={() => setHasBriefing((prev) => !prev)}
-              style={[
-                styles.chip,
-                {
-                  backgroundColor: theme.surfaceMuted,
-                  borderColor: hasBriefing ? theme.actionPrimary : theme.border,
-                },
-              ]}
-            >
-              <Text style={[styles.chipText, { color: theme.textPrimary }]}>
-                Recallable: {hasBriefing ? "On" : "Off"}
-              </Text>
-            </Pressable>
           </View>
 
           <Text
@@ -318,7 +330,7 @@ export default function JennyDemoScreen() {
           </View>
         </View>
 
-        {/* Simulated PDF Page Canvas for Visual Contrast & Scroll Testing */}
+        {/* Simulated PDF Page Canvas */}
         <View
           style={[
             styles.mockPaper,
@@ -336,7 +348,7 @@ export default function JennyDemoScreen() {
           </Text>
 
           <Text style={[styles.paperHeading, { color: theme.textPrimary }]}>
-            3 Model Architecture
+            3 Model Architecture (Currently viewing Page {currentPage})
           </Text>
           <Text style={[styles.paperBody, { color: theme.textSecondary }]}>
             Most competitive neural sequence transduction models have an
@@ -364,37 +376,27 @@ export default function JennyDemoScreen() {
           <Text style={[styles.paperBody, { color: theme.textSecondary }]}>
             The Transformer follows this overall architecture using stacked
             self-attention and point-wise, fully connected layers for both the
-            encoder and decoder. Scroll up and down behind the bottom-right dock
-            to inspect glass refraction, corner reachability, and reading-spine
-            clearance across every state.
-          </Text>
-
-          <Text style={[styles.paperBody, { color: theme.textSecondary }]}>
-            3.2.1 Scaled Dot-Product Attention: We compute the dot products of
-            the query with all keys, divide each by √dₖ, and apply a softmax
-            function to obtain the weights on the values. In practice, we
-            compute the attention function on a set of queries simultaneously,
-            packed together into a matrix Q.
+            encoder and decoder. Scroll up and down behind the bottom dock and
+            card to verify legibility and frosted contrast.
           </Text>
         </View>
       </ScrollView>
 
-      {/* Bottom-Right Anchored Jenny Dock */}
+      {/* Unified 2-Stage Morph Dock + Card Overlay */}
       <View
         pointerEvents="box-none"
-        style={[
-          styles.dockOverlay,
-          { bottom: insets.bottom + 14 },
-        ]}
+        style={[styles.bottomSlot, { bottom: insets.bottom + 14 }]}
       >
         <JennyDock
           mode={mode}
-          hasBriefing={hasBriefing}
+          briefing={MOCK_BRIEFING}
+          currentPage={currentPage}
           onPrimaryPress={handlePrimaryPress}
+          onOpenBriefing={handleOpenBriefing}
           onToggleBriefingPlay={handleToggleBriefingPlay}
           onReplayBriefing={handleReplayBriefing}
           onCloseBriefing={handleCloseBriefing}
-          onRecallBriefing={handleRecallBriefing}
+          onNavigatePage={handleNavigatePage}
         />
       </View>
     </View>
@@ -428,8 +430,12 @@ const styles = StyleSheet.create({
     fontWeight: "600",
     letterSpacing: -0.2,
   },
-  headerSpacer: {
+  pageBadge: {
     minWidth: 74,
+    textAlign: "right",
+    fontSize: 13,
+    fontWeight: "600",
+    fontVariant: ["tabular-nums"],
   },
   scroll: {
     flex: 1,
@@ -516,7 +522,7 @@ const styles = StyleSheet.create({
     fontWeight: "500",
     textAlign: "center",
   },
-  dockOverlay: {
+  bottomSlot: {
     position: "absolute",
     left: 16,
     right: 16,
