@@ -110,15 +110,19 @@ class ControlMessageProcessor(FrameProcessor):
 
 class SpeechBoundaryNotifier(FrameProcessor):
     """
-    Tracks assistant speech turns across multi-sentence LLM responses.
+    Tracks assistant turns across LLM processing and multi-sentence TTS synthesis.
     Emits BOT_STARTED_SPEAKING on the first TTS audio of a turn,
     and BOT_STOPPED_SPEAKING only when all sentences of the turn have finished
-    (signaled by LLMFullResponseEndFrame).
+    (or if an in-flight processing turn aborts via ErrorFrame before speech begins).
     """
 
     def __init__(self):
         super().__init__()
         self._is_turn_speaking = False
+        self._is_turn_processing = False
+
+    def mark_turn_processing(self):
+        self._is_turn_processing = True
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         await super().process_frame(frame, direction)
@@ -131,21 +135,30 @@ class SpeechBoundaryNotifier(FrameProcessor):
                     OutputTransportMessageFrame(message={"type": "BOT_STARTED_SPEAKING"}),
                     direction,
                 )
-        elif isinstance(frame, (LLMFullResponseEndFrame, EndFrame)) and self._is_turn_speaking:
+        elif isinstance(frame, (LLMFullResponseEndFrame, EndFrame)) and (
+            self._is_turn_speaking or self._is_turn_processing
+        ):
             self._is_turn_speaking = False
+            self._is_turn_processing = False
             logger.info("[VoiceSession] Assistant turn completed -> notifying mobile client.")
             await self.push_frame(
                 OutputTransportMessageFrame(message={"type": "BOT_STOPPED_SPEAKING"}),
                 direction,
             )
-        elif (
-            isinstance(frame, (InterruptionFrame, CancelFrame, ErrorFrame))
-            and self._is_turn_speaking
+        elif isinstance(frame, (InterruptionFrame, CancelFrame, ErrorFrame)) and (
+            self._is_turn_speaking or self._is_turn_processing
         ):
+            was_processing_only = self._is_turn_processing and not self._is_turn_speaking
             self._is_turn_speaking = False
+            self._is_turn_processing = False
             logger.info(
                 f"[VoiceSession] Assistant turn cancelled/interrupted ({type(frame).__name__})."
             )
+            if isinstance(frame, ErrorFrame) and was_processing_only:
+                await self.push_frame(
+                    OutputTransportMessageFrame(message={"type": "BOT_STOPPED_SPEAKING"}),
+                    direction,
+                )
 
         await self.push_frame(frame, direction)
 
@@ -341,6 +354,14 @@ async def run_voice_session(websocket: WebSocket, doc_id: str, initial_page: int
 
     # 8. Assemble Pipeline
     speech_notifier = SpeechBoundaryNotifier()
+
+    @context_aggregator.user().event_handler("on_user_turn_message_added")
+    async def on_user_turn_message_added(agg, message):
+        speech_notifier.mark_turn_processing()
+        logger.info("[VoiceSession] User turn committed -> notifying mobile client (BOT_PROCESSING).")
+        await transport.output().send_message(
+            OutputTransportMessageFrame(message={"type": "BOT_PROCESSING"})
+        )
 
     pipeline = Pipeline(
         [
