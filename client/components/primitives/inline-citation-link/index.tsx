@@ -21,22 +21,11 @@ export const InlineCitationLink: React.FC<InlineCitationLinkProps> = ({
   onPress,
   style,
 }) => {
-  const { theme, isDark } = useTheme();
+  const { theme } = useTheme();
   const [pressed, setPressed] = useState(false);
 
-  const restColor = muted
-    ? theme.textTertiary
-    : isDark
-    ? "#0A84FF"
-    : "#007AFF";
-
-  const pressedColor = muted
-    ? isDark
-      ? "rgba(255, 255, 255, 0.25)"
-      : "rgba(0, 0, 0, 0.22)"
-    : isDark
-    ? "rgba(10, 132, 255, 0.45)"
-    : "rgba(0, 122, 255, 0.45)";
+  const restColor = muted ? theme.textTertiary : theme.accent;
+  const pressedColor = muted ? theme.textTertiaryPressed : theme.accentPressed;
 
   return (
     <Text

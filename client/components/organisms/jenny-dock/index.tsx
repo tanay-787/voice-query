@@ -162,6 +162,31 @@ function triggerLightImpact() {
   }
 }
 
+function hexToRgb01(hex: string): [number, number, number] {
+  const clean = hex.replace("#", "");
+  const n = parseInt(clean, 16);
+  if (Number.isNaN(n)) return [0.98, 0.98, 0.99];
+  return [(n >> 16) / 255, ((n >> 8) & 0xff) / 255, (n & 0xff) / 255];
+}
+
+function parseRgba01(rgba: string): {
+  rgb: [number, number, number];
+  alpha: number;
+} {
+  const match = rgba.match(
+    /rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/i
+  );
+  if (!match) return { rgb: [0, 0, 0], alpha: 0.08 };
+  return {
+    rgb: [
+      Number(match[1]) / 255,
+      Number(match[2]) / 255,
+      Number(match[3]) / 255,
+    ],
+    alpha: match[4] !== undefined ? Number(match[4]) : 1,
+  };
+}
+
 function isVoiceMode(mode: JennyDockMode): boolean {
   return (
     mode === "listening" ||
@@ -219,7 +244,7 @@ export const JennyDock: React.FC<JennyDockProps> = ({
   onNavigatePage,
   style,
 }) => {
-  const { theme, isDark } = useTheme();
+  const { theme } = useTheme();
   const { width: windowWidth } = useWindowDimensions();
   const reducedMotion = useReducedMotion();
 
@@ -348,14 +373,13 @@ export const JennyDock: React.FC<JennyDockProps> = ({
   };
 
   const colorRGB = useMemo<[number, number, number]>(
-    () => (isDark ? [0.13, 0.13, 0.15] : [0.98, 0.98, 0.99]),
-    [isDark]
+    () => hexToRgb01(theme.surfaceFloating),
+    [theme.surfaceFloating]
   );
-  const borderRGB = useMemo<[number, number, number]>(
-    () => (isDark ? [1.0, 1.0, 1.0] : [0.0, 0.0, 0.0]),
-    [isDark]
+  const { rgb: borderRGB, alpha: borderAlpha } = useMemo(
+    () => parseRgba01(theme.borderFloating),
+    [theme.borderFloating]
   );
-  const borderAlpha = isDark ? 0.14 : 0.08;
 
   const uniforms = useDerivedValue<Uniforms>(() => {
     const wP = wingProgressSV.value;
@@ -606,7 +630,7 @@ export const JennyDock: React.FC<JennyDockProps> = ({
         <View
           style={[
             styles.readyDot,
-            { backgroundColor: isDark ? "#0A84FF" : "#007AFF" },
+            { backgroundColor: theme.accent },
           ]}
         />
       </View>
