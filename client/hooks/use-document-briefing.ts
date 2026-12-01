@@ -14,6 +14,20 @@ import { fetchDocumentBriefing } from "@/services/api";
 
 export type BriefingStatus = "idle" | "analyzing" | "ready" | "dismissed";
 
+const SAS_EXPIRY_BUFFER_MS = 5 * 60 * 1000;
+
+function isSasUrlExpired(
+  url?: string | null,
+  bufferMs: number = SAS_EXPIRY_BUFFER_MS
+): boolean {
+  if (!url) return true;
+  const match = url.match(/[?&]se=([^&]+)/i);
+  if (!match?.[1]) return false;
+  const expiryMs = Date.parse(decodeURIComponent(match[1]));
+  if (Number.isNaN(expiryMs)) return false;
+  return Date.now() + bufferMs >= expiryMs;
+}
+
 interface UseDocumentBriefingProps {
   docId: string | null;
   syncStatus?: string;
@@ -56,19 +70,59 @@ export function useDocumentBriefing({
     setIsPlaying(false);
   }, []);
 
+  const refreshBriefingAudioUrl = useCallback(
+    async (targetDocId: string): Promise<LocalBriefingRecord | null> => {
+      try {
+        const result = await fetchDocumentBriefing(targetDocId, 4);
+        const spokenText = result?.spoken_briefing || result?.ai_response_text;
+        if (
+          result &&
+          result.status === "completed" &&
+          spokenText &&
+          result.audio_url
+        ) {
+          await saveDocumentBriefingLocal(targetDocId, result);
+          const refreshed = await getDocumentBriefingLocal(targetDocId);
+          if (refreshed && activeDocIdRef.current === targetDocId) {
+            setBriefing(refreshed);
+          }
+          return refreshed;
+        }
+      } catch (err) {
+        console.warn(`[BriefingHook] Failed to refresh briefing SAS URL for ${targetDocId}:`, err);
+      }
+      return null;
+    },
+    []
+  );
+
   const playWithUrl = useCallback(
-    async (url: string) => {
+    async (url: string, allowRefreshRetry: boolean = true) => {
+      const targetDocId = activeDocIdRef.current;
+      let resolvedUrl = url;
+
+      if (targetDocId && isSasUrlExpired(resolvedUrl)) {
+        console.log(`[BriefingHook] Cached SAS URL expired for ${targetDocId}, refreshing...`);
+        const refreshed = await refreshBriefingAudioUrl(targetDocId);
+        if (activeDocIdRef.current !== targetDocId) return;
+        if (refreshed?.audio_url) {
+          resolvedUrl = refreshed.audio_url;
+        }
+      }
+
       try {
         stopAudio();
 
-        console.log(`[BriefingHook] Initializing audio playback session for: ${url}`);
+        console.log(`[BriefingHook] Initializing audio playback session for: ${resolvedUrl}`);
         await setAudioModeAsync({
           playsInSilentMode: true,
           allowsRecording: false,
+          interruptionMode: "duckOthers",
+          shouldRouteThroughEarpiece: false,
         });
         await setIsAudioActiveAsync(true);
 
-        const player = createAudioPlayer(url, {
+        const player = createAudioPlayer(resolvedUrl, {
           keepAudioSessionActive: true,
         });
         player.volume = 1.0;
@@ -78,6 +132,17 @@ export function useDocumentBriefing({
           if (playbackStatus.status === "error" || playbackStatus.error) {
             console.error("[BriefingHook] Audio playback error:", playbackStatus.error || playbackStatus);
             stopAudio();
+            if (allowRefreshRetry && targetDocId && activeDocIdRef.current === targetDocId) {
+              console.log(`[BriefingHook] Retrying playback with fresh SAS URL for ${targetDocId}...`);
+              refreshBriefingAudioUrl(targetDocId).then((refreshed) => {
+                if (
+                  refreshed?.audio_url &&
+                  activeDocIdRef.current === targetDocId
+                ) {
+                  playWithUrl(refreshed.audio_url, false);
+                }
+              });
+            }
           } else if (playbackStatus.didJustFinish) {
             console.log("[BriefingHook] Briefing audio playback completed.");
             stopAudio();
@@ -93,7 +158,7 @@ export function useDocumentBriefing({
         stopAudio();
       }
     },
-    [stopAudio]
+    [stopAudio, refreshBriefingAudioUrl]
   );
 
   const play = useCallback(async () => {
@@ -162,6 +227,23 @@ export function useDocumentBriefing({
           console.log(`[BriefingHook] Loaded cached briefing from SQLite for ${docId}`);
           setBriefing(localRecord);
           setStatus("ready");
+
+          const urlExpired = isSasUrlExpired(localRecord.audio_url);
+          if (urlExpired) {
+            console.log(`[BriefingHook] Cached audio SAS expired for ${docId}; refreshing in background.`);
+            const refreshed = await refreshBriefingAudioUrl(docId);
+            if (isCancelled || activeDocIdRef.current !== docId) return;
+            const urlToPlay = refreshed?.audio_url ?? localRecord.audio_url;
+            if (autoPlay && !hasAutoPlayedRef.current && urlToPlay) {
+              hasAutoPlayedRef.current = true;
+              setTimeout(() => {
+                if (activeDocIdRef.current === docId) {
+                  playWithUrl(urlToPlay, false);
+                }
+              }, 350);
+            }
+            return;
+          }
 
           if (autoPlay && !hasAutoPlayedRef.current) {
             hasAutoPlayedRef.current = true;
@@ -251,7 +333,7 @@ export function useDocumentBriefing({
       isCancelled = true;
       stopAudio();
     };
-  }, [docId, autoPlay, stopAudio, playWithUrl]);
+  }, [docId, autoPlay, stopAudio, playWithUrl, refreshBriefingAudioUrl]);
 
   return {
     status,
