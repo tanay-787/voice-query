@@ -85,17 +85,19 @@ export class PcmAudioPlayer {
     const uint8 = new Uint8Array(chunk);
     this.chunks.push(uint8);
 
-    // Safety net: in the unlikely event BOT_STOPPED_SPEAKING is delayed,
-    // trigger playback after 3 seconds of stream inactivity so audio isn't lost.
+    // Safety net: in the unlikely event BOT_STOPPED_SPEAKING is delayed or dropped,
+    // trigger playback after 8 seconds of stream inactivity without prematurely cutting
+    // multi-sentence turns.
     if (this.safetyTimer) {
       clearTimeout(this.safetyTimer);
     }
     this.safetyTimer = setTimeout(async () => {
+      if (this.chunks.length === 0) return;
       console.log(
-        `[PcmAudioPlayer] Safety net triggered after 3000ms idle (${this.chunks.length} chunks queued).`
+        `[PcmAudioPlayer] Safety net triggered after 8000ms idle (${this.chunks.length} chunks queued).`
       );
       await this.playBufferedTurn();
-    }, 3000);
+    }, 8000);
   }
 
   public clearBuffer(): void {
@@ -108,6 +110,10 @@ export class PcmAudioPlayer {
 
   public hasBufferedAudio(): boolean {
     return this.chunks.length > 0;
+  }
+
+  public isCurrentlyPlaying(): boolean {
+    return this.isPlaying;
   }
 
   public async playBufferedTurn(): Promise<boolean> {

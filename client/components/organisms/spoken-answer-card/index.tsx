@@ -13,7 +13,7 @@ import Animated, {
   withTiming,
 } from "react-native-reanimated";
 import { AppSymbol } from "@/components/primitives/app-symbol";
-import { GlassSurface } from "@/components/primitives/glass-surface";
+import { InlineCitationLink } from "@/components/primitives/inline-citation-link";
 import { useTheme } from "@/context/theme-context";
 import { parseAnswerCitations } from "./citation-parser";
 import type { SpokenAnswerCardProps } from "./types";
@@ -122,13 +122,20 @@ export const SpokenAnswerCard: React.FC<SpokenAnswerCardProps> = ({
       style={[styles.animatedShell, style]}
     >
       <Animated.View style={animatedCardStyle}>
-        <GlassSurface
-          borderRadius={22}
-          glassStyle="regular"
-          blurIntensity={85}
-          style={styles.surface}
+        <View
+          style={[
+            styles.surface,
+            {
+              backgroundColor: isDark
+                ? "rgba(33, 33, 38, 0.985)"
+                : "rgba(250, 250, 252, 0.985)",
+              borderColor: isDark
+                ? "rgba(255, 255, 255, 0.14)"
+                : "rgba(0, 0, 0, 0.08)",
+            },
+          ]}
         >
-          {/* Swipeable Grabber + Header Chrome */}
+          {/* Swipeable Grabber + Header Chrome (aligned with JennyCard) */}
           <GestureDetector gesture={dismissGesture}>
             <View style={styles.dragZone}>
               <View
@@ -137,6 +144,19 @@ export const SpokenAnswerCard: React.FC<SpokenAnswerCardProps> = ({
 
               <View style={styles.headerRow}>
                 <View style={styles.headerLeft}>
+                  <AppSymbol
+                    name="quote.bubble"
+                    fallback="message-circle"
+                    size={13}
+                    color={theme.textSecondary}
+                  />
+                  <Text
+                    style={[styles.headerTitle, { color: theme.textSecondary }]}
+                    numberOfLines={1}
+                  >
+                    Answer
+                  </Text>
+
                   {isDistantFromAnchor ? (
                     <Pressable
                       accessibilityRole="button"
@@ -144,55 +164,27 @@ export const SpokenAnswerCard: React.FC<SpokenAnswerCardProps> = ({
                       hitSlop={{ top: 8, bottom: 8, left: 6, right: 8 }}
                       onPress={() => handleCitationTap(primaryAnchorPage)}
                       style={({ pressed }) => [
-                        styles.returnAnchorBtn,
+                        styles.pageChip,
+                        styles.returnChip,
                         {
-                          backgroundColor: theme.actionPrimary,
-                          opacity: pressed ? 0.78 : 1,
+                          backgroundColor: iosLinkColor,
+                          opacity: pressed ? 0.65 : 1,
                         },
                       ]}
                     >
                       <AppSymbol
                         name="arrow.uturn.backward"
                         fallback="corner-up-left"
-                        size={11}
-                        color={theme.actionPrimaryLabel}
+                        size={10}
+                        color="#FFFFFF"
                       />
                       <Text
-                        style={[
-                          styles.returnAnchorText,
-                          { color: theme.actionPrimaryLabel },
-                        ]}
+                        style={[styles.pageChipText, { color: "#FFFFFF" }]}
                       >
-                        Return to Page {primaryAnchorPage}
+                        P{primaryAnchorPage}
                       </Text>
                     </Pressable>
-                  ) : primaryAnchorPage ? (
-                    <View
-                      style={[
-                        styles.anchorBadge,
-                        {
-                          backgroundColor: isDark
-                            ? "rgba(255, 255, 255, 0.12)"
-                            : "rgba(0, 0, 0, 0.05)",
-                        },
-                      ]}
-                    >
-                      <Text
-                        style={[
-                          styles.anchorText,
-                          { color: theme.textPrimary },
-                        ]}
-                      >
-                        On Page {primaryAnchorPage}
-                      </Text>
-                    </View>
-                  ) : (
-                    <Text
-                      style={[styles.headerTitle, { color: theme.textPrimary }]}
-                    >
-                      Answer
-                    </Text>
-                  )}
+                  ) : null}
                 </View>
 
                 <View style={styles.headerRight}>
@@ -212,8 +204,8 @@ export const SpokenAnswerCard: React.FC<SpokenAnswerCardProps> = ({
                         {
                           backgroundColor: autoScroll
                             ? isDark
-                              ? "rgba(255, 255, 255, 0.12)"
-                              : "rgba(0, 0, 0, 0.06)"
+                              ? "rgba(255, 255, 255, 0.10)"
+                              : "rgba(0, 0, 0, 0.05)"
                             : "transparent",
                           opacity: pressed ? 0.7 : 1,
                         },
@@ -222,8 +214,8 @@ export const SpokenAnswerCard: React.FC<SpokenAnswerCardProps> = ({
                       <AppSymbol
                         name={autoScroll ? "location.fill" : "location.slash"}
                         fallback={autoScroll ? "navigation" : "navigation-2"}
-                        size={12}
-                        color={autoScroll ? theme.success : theme.textTertiary}
+                        size={11}
+                        color={autoScroll ? theme.textPrimary : theme.textTertiary}
                       />
                       <Text
                         style={[
@@ -247,19 +239,14 @@ export const SpokenAnswerCard: React.FC<SpokenAnswerCardProps> = ({
                     onPress={handleCloseTap}
                     style={({ pressed }) => [
                       styles.closeBtn,
-                      {
-                        backgroundColor: isDark
-                          ? "rgba(255, 255, 255, 0.12)"
-                          : "rgba(0, 0, 0, 0.06)",
-                        opacity: pressed ? 0.7 : 1,
-                      },
+                      { opacity: pressed ? 0.55 : 1 },
                     ]}
                   >
                     <AppSymbol
                       name="xmark"
                       fallback="x"
-                      size={12}
-                      color={theme.textPrimary}
+                      size={13}
+                      color={theme.textSecondary}
                     />
                   </Pressable>
                 </View>
@@ -280,29 +267,22 @@ export const SpokenAnswerCard: React.FC<SpokenAnswerCardProps> = ({
             >
               {segments.map((seg, idx) => {
                 if (seg.type === "citation") {
-                  const isCurrent = currentPage === seg.page;
                   return (
-                    <Text
+                    <InlineCitationLink
                       key={idx}
-                      onPress={() => handleCitationTap(seg.page)}
-                      accessibilityRole="link"
-                      accessibilityLabel={`Navigate to Page ${seg.page}`}
-                      style={[
-                        styles.inlineCitation,
-                        {
-                          color: isCurrent ? theme.success : iosLinkColor,
-                        },
-                      ]}
+                      page={seg.page}
+                      onPress={handleCitationTap}
+                      style={styles.inlineCitation}
                     >
-                      {seg.content} ↗
-                    </Text>
+                      {seg.content}↗
+                    </InlineCitationLink>
                   );
                 }
                 return <Text key={idx}>{seg.content}</Text>;
               })}
             </Text>
           </ScrollView>
-        </GlassSurface>
+        </View>
       </Animated.View>
     </Animated.View>
   );
@@ -313,12 +293,11 @@ const styles = StyleSheet.create({
     width: "100%",
   },
   surface: {
-    maxHeight: 228,
-    shadowColor: "#000000",
-    shadowOffset: { width: 0, height: 6 },
-    shadowOpacity: 0.14,
-    shadowRadius: 16,
-    elevation: 6,
+    maxHeight: 192,
+    borderRadius: 22,
+    borderCurve: "continuous",
+    borderWidth: 1,
+    overflow: "hidden",
   },
   dragZone: {
     paddingTop: 8,
@@ -326,23 +305,23 @@ const styles = StyleSheet.create({
     paddingBottom: 6,
   },
   grabber: {
-    width: 34,
-    height: 4,
+    width: 32,
+    height: 3.5,
     borderRadius: 2,
     alignSelf: "center",
-    opacity: 0.35,
-    marginBottom: 8,
+    opacity: 0.3,
+    marginBottom: 6,
   },
   headerRow: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    minHeight: 30,
+    minHeight: 24,
   },
   headerLeft: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 8,
+    gap: 6,
   },
   headerRight: {
     flexDirection: "row",
@@ -350,70 +329,57 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   headerTitle: {
-    fontSize: 13,
+    fontSize: 11.5,
     fontWeight: "600",
-    letterSpacing: -0.2,
+    letterSpacing: 0.4,
+    textTransform: "uppercase",
   },
   modeChip: {
     flexDirection: "row",
     alignItems: "center",
     gap: 4,
-    height: 30,
-    paddingHorizontal: 10,
-    borderRadius: 15,
+    height: 22,
+    paddingHorizontal: 7,
+    borderRadius: 11,
     borderCurve: "continuous",
   },
   modeChipText: {
-    fontSize: 12,
+    fontSize: 11,
     fontWeight: "600",
   },
-  returnAnchorBtn: {
+  pageChip: {
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 6,
+  },
+  returnChip: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 5,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 14,
-    borderCurve: "continuous",
+    gap: 4,
   },
-  returnAnchorText: {
-    fontSize: 12,
-    fontWeight: "600",
-    fontVariant: ["tabular-nums"],
-  },
-  anchorBadge: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 5,
-    paddingHorizontal: 9,
-    paddingVertical: 5,
-    borderRadius: 12,
-    borderCurve: "continuous",
-  },
-  anchorText: {
-    fontSize: 12,
-    fontWeight: "600",
+  pageChipText: {
+    fontSize: 11,
+    fontWeight: "700",
+    letterSpacing: -0.1,
     fontVariant: ["tabular-nums"],
   },
   closeBtn: {
-    width: 30,
-    height: 30,
-    borderRadius: 15,
+    width: 24,
+    height: 24,
     alignItems: "center",
     justifyContent: "center",
   },
   scrollView: {
-    maxHeight: 154,
+    maxHeight: 132,
   },
   scrollContent: {
-    paddingHorizontal: 16,
-    paddingTop: 2,
+    paddingHorizontal: 14,
     paddingBottom: 14,
   },
   bodyText: {
-    fontSize: 15,
-    lineHeight: 22,
-    letterSpacing: -0.15,
+    fontSize: 13.5,
+    lineHeight: 19,
+    letterSpacing: -0.1,
     fontWeight: "400",
   },
   inlineCitation: {

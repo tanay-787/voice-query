@@ -9,7 +9,6 @@ import {
   View,
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { router } from "expo-router";
 import {
   Drawer,
   DrawerContentScrollView,
@@ -259,32 +258,6 @@ function CustomDrawerContent(props: DrawerContentComponentProps) {
           </View>
         )}
       </View>
-
-      {__DEV__ ? (
-        <View style={styles.devFooter}>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Open Jenny Dock Lab"
-            onPress={() => {
-              props.navigation.closeDrawer();
-              router.push("/jenny-demo");
-            }}
-            style={({ pressed }) => [
-              styles.devLabBtn,
-              {
-                backgroundColor: theme.surfaceMuted,
-                borderColor: theme.border,
-                opacity: pressed ? 0.7 : 1,
-              },
-            ]}
-          >
-            <Feather name="sliders" size={14} color={theme.textSecondary} />
-            <Text style={[styles.devLabText, { color: theme.textSecondary }]}>
-              Jenny Dock Lab
-            </Text>
-          </Pressable>
-        </View>
-      ) : null}
     </DrawerContentScrollView>
   );
 }
@@ -425,24 +398,5 @@ const styles = StyleSheet.create({
   emptyActionText: {
     fontSize: 12,
     fontWeight: "600",
-  },
-  devFooter: {
-    marginTop: "auto",
-    paddingHorizontal: 18,
-    paddingTop: 20,
-    paddingBottom: 16,
-  },
-  devLabBtn: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    borderRadius: 12,
-    borderWidth: StyleSheet.hairlineWidth,
-  },
-  devLabText: {
-    fontSize: 13,
-    fontWeight: "500",
   },
 });

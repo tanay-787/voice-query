@@ -8,13 +8,12 @@ import * as DocumentPicker from "expo-document-picker";
 import { AppSymbol } from "@/components/primitives/app-symbol";
 import { EmptyCollectionState } from "@/components/blocks/empty-collection-v1";
 import { PdfCanvas, type PdfCanvasRef } from "@/components/organisms/pdf-canvas";
-import { VoicePill } from "@/components/organisms/voice-pill";
 import { SpokenAnswerCard } from "@/components/organisms/spoken-answer-card";
 import {
-  BriefingAnalyzingPill,
-  ExecutiveBriefingBar,
-  ExecutiveBriefingCard,
-} from "@/components/organisms/executive-briefing";
+  JennyDock,
+  type JennyBriefingData,
+  type JennyDockMode,
+} from "@/components/organisms/jenny-dock";
 import { useVoiceSession } from "@/hooks/use-voice-session";
 import { useDocumentBriefing } from "@/hooks/use-document-briefing";
 import { useOnboarding } from "@/context/onboarding-context";
@@ -63,12 +62,20 @@ export default function DocumentCanvasScreen() {
     },
   });
 
-  // Automatically pause briefing playback if interactive real-time voice connects
+  // Reset card visibility when switching active documents
   React.useEffect(() => {
-    const isVoiceActive =
+    setShowBriefingCard(false);
+  }, [targetDocId]);
+
+  // Automatically pause briefing playback and tuck card if interactive voice connects
+  React.useEffect(() => {
+    const isVoiceConnectingOrLive =
       voiceSession.status === "connecting" || voiceSession.status === "connected";
-    if (isVoiceActive && briefing.isPlaying) {
-      briefing.pause();
+    if (isVoiceConnectingOrLive) {
+      if (briefing.isPlaying) {
+        briefing.pause();
+      }
+      setShowBriefingCard(false);
     }
   }, [voiceSession.status, briefing.isPlaying, briefing]);
 
@@ -121,7 +128,9 @@ export default function DocumentCanvasScreen() {
                 text: "✦ Executive Briefing",
                 onPress: () => {
                   briefing.reopen();
+                  voiceSession.clearAssistantResponse();
                   setShowBriefingCard(true);
+                  briefing.play();
                 },
               },
             ]
@@ -177,6 +186,69 @@ export default function DocumentCanvasScreen() {
 
   const isVoiceActive =
     voiceSession.status === "connecting" || voiceSession.status === "connected";
+
+  const jennyDockMode: JennyDockMode = React.useMemo(() => {
+    if (voiceSession.isSpeaking) return "speaking";
+    if (voiceSession.isProcessing) return "reviewing";
+    if (isVoiceActive) return "listening";
+
+    if (briefing.status === "analyzing") return "analyzing";
+
+    if (briefing.status === "ready" && briefing.briefing) {
+      if (!showBriefingCard) {
+        // Defer upper [📄] Briefing FAB while SpokenAnswerCard occupies the same bottom-right band
+        return voiceSession.assistantResponse ? "idle" : "briefing_ready";
+      }
+      if (briefing.playbackState === "playing") return "briefing_playing";
+      if (briefing.playbackState === "finished") return "briefing_finished";
+      return "briefing_paused";
+    }
+
+    return "idle";
+  }, [
+    voiceSession.isSpeaking,
+    voiceSession.isProcessing,
+    voiceSession.assistantResponse,
+    isVoiceActive,
+    briefing.status,
+    briefing.briefing,
+    briefing.playbackState,
+    showBriefingCard,
+  ]);
+
+  const dockBriefing: JennyBriefingData | undefined = React.useMemo(() => {
+    if (!briefing.briefing) return undefined;
+    return {
+      title: activeDoc?.name,
+      overview: briefing.briefing.overview,
+      key_takeaways: briefing.briefing.key_takeaways,
+    };
+  }, [activeDoc?.name, briefing.briefing]);
+
+  const handleDockPrimaryPress = React.useCallback(() => {
+    if (isVoiceActive) {
+      voiceSession.toggle();
+      return;
+    }
+    if (briefing.isPlaying) {
+      briefing.pause();
+    }
+    setShowBriefingCard(false);
+    voiceSession.toggle();
+  }, [isVoiceActive, voiceSession, briefing]);
+
+  const handleOpenBriefing = React.useCallback(() => {
+    voiceSession.clearAssistantResponse();
+    setShowBriefingCard(true);
+    briefing.play();
+  }, [voiceSession, briefing]);
+
+  const handleCloseBriefing = React.useCallback(() => {
+    if (briefing.isPlaying) {
+      briefing.pause();
+    }
+    setShowBriefingCard(false);
+  }, [briefing]);
 
   return (
     <View style={[styles.container, { backgroundColor: theme.background }]}>
@@ -279,13 +351,15 @@ export default function DocumentCanvasScreen() {
             onPageChange={handlePdfPageChange}
           />
 
-          {/* Bottom Floating Overlay Stack (Answer Card / Briefing Card + Voice Pill / Briefing Bar) */}
-          <View
-            pointerEvents="box-none"
-            style={[styles.bottomOverlayStack, { bottom: insets.bottom + 14 }]}
-          >
-            {/* Spoken Answer Card from interactive Q&A */}
-            {voiceSession.assistantResponse && (
+          {/* Spoken Answer Card from interactive Q&A (clears 44px dock + 10px gap) */}
+          {voiceSession.assistantResponse && !showBriefingCard ? (
+            <View
+              pointerEvents="box-none"
+              style={[
+                styles.answerCardSlot,
+                { bottom: insets.bottom + 68 },
+              ]}
+            >
               <SpokenAnswerCard
                 answerText={voiceSession.assistantResponse}
                 primaryAnchorPage={voiceSession.primaryAnchorPage}
@@ -298,46 +372,28 @@ export default function DocumentCanvasScreen() {
                 }}
                 onClose={voiceSession.clearAssistantResponse}
               />
-            )}
+            </View>
+          ) : null}
 
-            {/* Executive Briefing Card (Summary & Key Takeaways) */}
-            {!isVoiceActive &&
-              briefing.status === "ready" &&
-              showBriefingCard &&
-              briefing.briefing && (
-                <ExecutiveBriefingCard
-                  briefing={briefing.briefing}
-                  currentPage={activeDoc.currentPage}
-                  onNavigatePage={(page) => {
-                    console.log(`[DocumentCanvasScreen] Navigating from briefing to Page ${page}`);
-                    pdfCanvasRef.current?.setPage(page);
-                  }}
-                  onClose={() => setShowBriefingCard(false)}
-                />
-              )}
-
-            {/* 3-Act Native State Machine: Analyzing Pill -> Briefing Bar -> Voice Pill */}
-            {!isVoiceActive && briefing.status === "analyzing" ? (
-              <BriefingAnalyzingPill />
-            ) : !isVoiceActive && briefing.status === "ready" ? (
-              <ExecutiveBriefingBar
-                isPlaying={briefing.isPlaying}
-                isSummaryOpen={showBriefingCard}
-                onTogglePlay={briefing.togglePlay}
-                onDismiss={briefing.dismiss}
-                onToggleSummary={() => setShowBriefingCard((prev) => !prev)}
-              />
-            ) : (
-              <VoicePill
-                status={voiceSession.status}
-                lastTranscript={
-                  voiceSession.assistantResponse ? null : voiceSession.userTranscript
-                }
-                isSpeaking={voiceSession.isSpeaking}
-                onToggle={voiceSession.toggle}
-                onInterrupt={voiceSession.interrupt}
-              />
-            )}
+          {/* Unified Morphing Jenny Dock (Bottom-Right Anchor) */}
+          <View
+            pointerEvents="box-none"
+            style={[styles.jennyDockSlot, { bottom: insets.bottom + 14 }]}
+          >
+            <JennyDock
+              mode={jennyDockMode}
+              briefing={dockBriefing}
+              currentPage={activeDoc.currentPage}
+              onPrimaryPress={handleDockPrimaryPress}
+              onOpenBriefing={handleOpenBriefing}
+              onToggleBriefingPlay={briefing.togglePlay}
+              onReplayBriefing={briefing.replay}
+              onCloseBriefing={handleCloseBriefing}
+              onNavigatePage={(page) => {
+                console.log(`[DocumentCanvasScreen] Navigating from briefing to Page ${page}`);
+                pdfCanvasRef.current?.setPage(page);
+              }}
+            />
           </View>
         </View>
       ) : (
@@ -410,12 +466,18 @@ const styles = StyleSheet.create({
     flex: 1,
     position: "relative",
   },
-  bottomOverlayStack: {
+  answerCardSlot: {
     position: "absolute",
     left: 16,
     right: 16,
     alignItems: "center",
-    gap: 10,
+    zIndex: 24,
+  },
+  jennyDockSlot: {
+    position: "absolute",
+    left: 16,
+    right: 16,
+    alignItems: "flex-end",
     zIndex: 25,
   },
 });

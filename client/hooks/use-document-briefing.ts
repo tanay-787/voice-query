@@ -13,6 +13,7 @@ import {
 import { fetchDocumentBriefing } from "@/services/api";
 
 export type BriefingStatus = "idle" | "analyzing" | "ready" | "dismissed";
+export type BriefingPlaybackState = "idle" | "playing" | "paused" | "finished";
 
 const SAS_EXPIRY_BUFFER_MS = 5 * 60 * 1000;
 
@@ -37,10 +38,11 @@ interface UseDocumentBriefingProps {
 export function useDocumentBriefing({
   docId,
   syncStatus,
-  autoPlay = true,
+  autoPlay = false,
 }: UseDocumentBriefingProps) {
   const [status, setStatus] = useState<BriefingStatus>("idle");
-  const [isPlaying, setIsPlaying] = useState<boolean>(false);
+  const [playbackState, setPlaybackState] = useState<BriefingPlaybackState>("idle");
+  const isPlaying = playbackState === "playing";
   const [briefing, setBriefing] = useState<LocalBriefingRecord | null>(null);
 
   const playerRef = useRef<AudioPlayer | null>(null);
@@ -49,7 +51,7 @@ export function useDocumentBriefing({
   activeDocIdRef.current = docId;
   const hasAutoPlayedRef = useRef<boolean>(false);
 
-  const stopAudio = useCallback(() => {
+  const stopAudio = useCallback((nextState: BriefingPlaybackState = "idle") => {
     if (statusSubRef.current) {
       try {
         statusSubRef.current.remove();
@@ -67,7 +69,7 @@ export function useDocumentBriefing({
       }
       playerRef.current = null;
     }
-    setIsPlaying(false);
+    setPlaybackState(nextState);
   }, []);
 
   const refreshBriefingAudioUrl = useCallback(
@@ -145,13 +147,13 @@ export function useDocumentBriefing({
             }
           } else if (playbackStatus.didJustFinish) {
             console.log("[BriefingHook] Briefing audio playback completed.");
-            stopAudio();
+            stopAudio("finished");
           }
         });
         statusSubRef.current = sub;
 
         player.play();
-        setIsPlaying(true);
+        setPlaybackState("playing");
         console.log("[BriefingHook] Successfully started playing executive briefing audio.");
       } catch (err) {
         console.error("[BriefingHook] Failed to play briefing audio:", err);
@@ -166,6 +168,31 @@ export function useDocumentBriefing({
       console.warn("[BriefingHook] No audio URL available for briefing playback");
       return;
     }
+    // Resume from current playback position when paused instead of restarting at 0:00
+    if (playerRef.current) {
+      try {
+        await setAudioModeAsync({
+          playsInSilentMode: true,
+          allowsRecording: false,
+          interruptionMode: "duckOthers",
+          shouldRouteThroughEarpiece: false,
+        });
+        await setIsAudioActiveAsync(true);
+        playerRef.current.play();
+        setPlaybackState("playing");
+        return;
+      } catch (err) {
+        console.warn("[BriefingHook] Resume failed, reloading player:", err);
+      }
+    }
+    await playWithUrl(briefing.audio_url);
+  }, [briefing?.audio_url, playWithUrl]);
+
+  const replay = useCallback(async () => {
+    if (!briefing?.audio_url) {
+      console.warn("[BriefingHook] No audio URL available for briefing replay");
+      return;
+    }
     await playWithUrl(briefing.audio_url);
   }, [briefing?.audio_url, playWithUrl]);
 
@@ -176,8 +203,8 @@ export function useDocumentBriefing({
       } catch (err) {
         console.warn("[BriefingHook] Error pausing player:", err);
       }
+      setPlaybackState("paused");
     }
-    setIsPlaying(false);
   }, []);
 
   const togglePlay = useCallback(() => {
@@ -337,9 +364,11 @@ export function useDocumentBriefing({
 
   return {
     status,
+    playbackState,
     isPlaying,
     briefing,
     play,
+    replay,
     pause,
     togglePlay,
     dismiss,
