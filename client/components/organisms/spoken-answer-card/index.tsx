@@ -39,7 +39,7 @@ export const SpokenAnswerCard: React.FC<SpokenAnswerCardProps> = ({
   onClose,
   style,
 }) => {
-  const { theme, isDark } = useTheme();
+  const { theme } = useTheme();
   const reducedMotion = useReducedMotion();
   const translateY = useSharedValue(0);
 
@@ -57,8 +57,6 @@ export const SpokenAnswerCard: React.FC<SpokenAnswerCardProps> = ({
     primaryAnchorPage !== null &&
     primaryAnchorPage !== undefined &&
     currentPage !== primaryAnchorPage;
-
-  const iosLinkColor = isDark ? "#0A84FF" : "#007AFF";
 
   const dismissGesture = Gesture.Pan()
     .activeOffsetY(8)
@@ -126,12 +124,8 @@ export const SpokenAnswerCard: React.FC<SpokenAnswerCardProps> = ({
           style={[
             styles.surface,
             {
-              backgroundColor: isDark
-                ? "rgba(33, 33, 38, 0.985)"
-                : "rgba(250, 250, 252, 0.985)",
-              borderColor: isDark
-                ? "rgba(255, 255, 255, 0.14)"
-                : "rgba(0, 0, 0, 0.08)",
+              backgroundColor: theme.surfaceFloatingCard,
+              borderColor: theme.borderFloating,
             },
           ]}
         >
@@ -167,7 +161,7 @@ export const SpokenAnswerCard: React.FC<SpokenAnswerCardProps> = ({
                         styles.pageChip,
                         styles.returnChip,
                         {
-                          backgroundColor: iosLinkColor,
+                          backgroundColor: theme.accent,
                           opacity: pressed ? 0.65 : 1,
                         },
                       ]}
@@ -176,10 +170,10 @@ export const SpokenAnswerCard: React.FC<SpokenAnswerCardProps> = ({
                         name="arrow.uturn.backward"
                         fallback="corner-up-left"
                         size={10}
-                        color="#FFFFFF"
+                        color={theme.accentLabel}
                       />
                       <Text
-                        style={[styles.pageChipText, { color: "#FFFFFF" }]}
+                        style={[styles.pageChipText, { color: theme.accentLabel }]}
                       >
                         P{primaryAnchorPage}
                       </Text>
@@ -203,9 +197,7 @@ export const SpokenAnswerCard: React.FC<SpokenAnswerCardProps> = ({
                         styles.modeChip,
                         {
                           backgroundColor: autoScroll
-                            ? isDark
-                              ? "rgba(255, 255, 255, 0.10)"
-                              : "rgba(0, 0, 0, 0.05)"
+                            ? theme.chipSurface
                             : "transparent",
                           opacity: pressed ? 0.7 : 1,
                         },
