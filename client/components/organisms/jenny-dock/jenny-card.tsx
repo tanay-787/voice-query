@@ -10,6 +10,7 @@ import {
   type SharedValue,
 } from "react-native-reanimated";
 import { AppSymbol } from "@/components/primitives/app-symbol";
+import { InlineCitationLink } from "@/components/primitives/inline-citation-link";
 import { useTheme } from "@/context/theme-context";
 import type { JennyBriefingData } from "./types";
 
@@ -47,10 +48,8 @@ export const JennyCardContent: React.FC<JennyCardContentProps> = ({
   onNavigatePage,
   onClose,
 }) => {
-  const { theme, isDark } = useTheme();
+  const { theme } = useTheme();
   const reducedMotion = useReducedMotion();
-
-  const iosLinkColor = isDark ? "#0A84FF" : "#007AFF";
 
   const handleClose = () => {
     triggerLightImpact();
@@ -165,35 +164,9 @@ export const JennyCardContent: React.FC<JennyCardContentProps> = ({
 
               return (
                 <View key={`takeaway-${idx}`} style={styles.takeawayRow}>
-                  {targetPage !== undefined && targetPage > 0 ? (
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel={`Navigate to Page ${targetPage}`}
-                      onPress={() => handlePageTap(targetPage)}
-                      style={({ pressed }) => [
-                        styles.pageChip,
-                        {
-                          backgroundColor: isCurrent
-                            ? iosLinkColor
-                            : isDark
-                            ? "rgba(10, 132, 255, 0.18)"
-                            : "rgba(0, 122, 255, 0.12)",
-                          opacity: pressed ? 0.75 : 1,
-                        },
-                      ]}
-                    >
-                      <Text
-                        style={[
-                          styles.pageChipText,
-                          {
-                            color: isCurrent ? "#FFFFFF" : iosLinkColor,
-                          },
-                        ]}
-                      >
-                        P. {targetPage}
-                      </Text>
-                    </Pressable>
-                  ) : null}
+                  <Text style={[styles.bullet, { color: theme.textTertiary }]}>
+                    •
+                  </Text>
                   <Text
                     style={[
                       styles.takeawayText,
@@ -201,6 +174,19 @@ export const JennyCardContent: React.FC<JennyCardContentProps> = ({
                     ]}
                   >
                     {item.point}
+                    {targetPage !== undefined && targetPage > 0 ? (
+                      <>
+                        {"  "}
+                        <InlineCitationLink
+                          page={targetPage}
+                          muted={isCurrent}
+                          onPress={handlePageTap}
+                          style={styles.inlinePageLink}
+                        >
+                          P{targetPage}↗
+                        </InlineCitationLink>
+                      </>
+                    ) : null}
                   </Text>
                 </View>
               );
@@ -272,18 +258,15 @@ const styles = StyleSheet.create({
   takeawayRow: {
     flexDirection: "row",
     alignItems: "flex-start",
-    gap: 8,
+    gap: 7,
   },
-  pageChip: {
-    paddingHorizontal: 6,
-    paddingVertical: 2.5,
-    borderRadius: 6,
-    marginTop: 1,
+  bullet: {
+    fontSize: 13,
+    lineHeight: 18,
   },
-  pageChipText: {
-    fontSize: 11,
-    fontWeight: "700",
-    letterSpacing: -0.1,
+  inlinePageLink: {
+    fontSize: 12,
+    fontWeight: "500",
     fontVariant: ["tabular-nums"],
   },
   takeawayText: {

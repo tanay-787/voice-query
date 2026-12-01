@@ -60,8 +60,17 @@ export function useVoiceSession({
   // Track whether auto-navigation has already occurred for the current turn
   const hasNavigatedThisTurnRef = useRef<boolean>(false);
 
+  const [isProcessing, setIsProcessing] = useState<boolean>(false);
+  const isProcessingRef = useRef<boolean>(false);
+
+  const setIsProcessingSync = useCallback((processing: boolean) => {
+    isProcessingRef.current = processing;
+    setIsProcessing(processing);
+  }, []);
+
   const [isSpeaking, setIsSpeaking] = useState<boolean>(false);
   const isSpeakingRef = useRef<boolean>(false);
+  const isReceivingTtsRef = useRef<boolean>(false);
 
   const setIsSpeakingSync = useCallback((speaking: boolean) => {
     isSpeakingRef.current = speaking;
@@ -83,7 +92,12 @@ export function useVoiceSession({
     channels: 1,
     encoding: "int16",
     onBuffer: (buffer) => {
-      if (clientRef.current && statusRef.current === "connected" && !isSpeakingRef.current) {
+      if (
+        clientRef.current &&
+        statusRef.current === "connected" &&
+        !isSpeakingRef.current &&
+        !isReceivingTtsRef.current
+      ) {
         clientRef.current.sendAudioChunk(buffer.data);
       }
     },
@@ -94,7 +108,7 @@ export function useVoiceSession({
   const startRecording = useCallback(async () => {
     if (isStartingRecordingRef.current) return;
     if (statusRef.current !== "connected" && statusRef.current !== "connecting") return;
-    if (isSpeakingRef.current) return;
+    if (isSpeakingRef.current || isReceivingTtsRef.current) return;
     if (audioStream.isStreaming) return;
 
     isStartingRecordingRef.current = true;
@@ -106,6 +120,14 @@ export function useVoiceSession({
         return;
       }
 
+      if (
+        statusRef.current !== "connected" ||
+        isSpeakingRef.current ||
+        isReceivingTtsRef.current
+      ) {
+        return;
+      }
+
       await setAudioModeAsync({
         allowsRecording: true,
         playsInSilentMode: true,
@@ -114,7 +136,12 @@ export function useVoiceSession({
       });
       await setIsAudioActiveAsync(true);
 
-      if (!audioStream.isStreaming) {
+      if (
+        statusRef.current === "connected" &&
+        !isSpeakingRef.current &&
+        !isReceivingTtsRef.current &&
+        !audioStream.isStreaming
+      ) {
         await audioStream.start();
         console.log("[useVoiceSession] Native 16kHz PCM audio stream active.");
       }
@@ -149,14 +176,23 @@ export function useVoiceSession({
   const pcmPlayerRef = useRef<PcmAudioPlayer | null>(null);
   if (!pcmPlayerRef.current) {
     pcmPlayerRef.current = new PcmAudioPlayer((playing) => {
+      if (playing) {
+        isReceivingTtsRef.current = false;
+        setIsProcessingSync(false);
+      }
       setIsSpeakingSync(playing);
-      if (!playing && statusRef.current === "connected") {
+      if (!playing && statusRef.current === "connected" && !isProcessingRef.current) {
         console.log("[useVoiceSession] Playback completed. Re-arming microphone for next turn...");
         if (rearmTimerRef.current) {
           clearTimeout(rearmTimerRef.current);
         }
         rearmTimerRef.current = setTimeout(() => {
-          if (statusRef.current === "connected" && !isSpeakingRef.current) {
+          if (
+            statusRef.current === "connected" &&
+            !isSpeakingRef.current &&
+            !isProcessingRef.current &&
+            !isReceivingTtsRef.current
+          ) {
             startRecordingRef.current?.();
           }
         }, 150);
@@ -217,6 +253,8 @@ export function useVoiceSession({
       onStatusChange: (newStatus) => {
         setStatus(newStatus);
         if (newStatus !== "connected") {
+          isReceivingTtsRef.current = false;
+          setIsProcessingSync(false);
           setIsSpeakingSync(false);
           stopRecording();
           pcmPlayerRef.current?.stop();
@@ -251,32 +289,44 @@ export function useVoiceSession({
             hasNavigatedThisTurnRef.current = false;
             setUserTranscript(event.text);
           }
+        } else if (event.type === "BOT_PROCESSING") {
+          setIsProcessingSync(true);
         } else if (event.type === "BOT_STARTED_SPEAKING") {
-          setIsSpeakingSync(true);
+          // Pause mic for half-duplex isolation while TTS chunks buffer; keep state in processing
+          // until PcmAudioPlayer begins actual speaker playback.
+          isReceivingTtsRef.current = true;
           stopRecording();
           pcmPlayerRef.current?.clearBuffer();
         } else if (event.type === "BOT_STOPPED_SPEAKING") {
+          isReceivingTtsRef.current = false;
           pcmPlayerRef.current
             ?.playBufferedTurn()
             .then((started) => {
-              if (!started) {
+              // Do NOT drop back to listening if playback is already active (e.g. safetyTimer triggered)
+              if (!started && !pcmPlayerRef.current?.isCurrentlyPlaying()) {
                 console.log("[useVoiceSession] No audio was buffered to play. Re-arming microphone.");
+                setIsProcessingSync(false);
                 setIsSpeakingSync(false);
                 startRecording();
               }
             })
             .catch((err) => {
               console.error("[useVoiceSession] Error playing buffered turn:", err);
-              setIsSpeakingSync(false);
-              startRecording();
+              if (!pcmPlayerRef.current?.isCurrentlyPlaying()) {
+                setIsProcessingSync(false);
+                setIsSpeakingSync(false);
+                startRecording();
+              }
             });
         } else if (event.type === "INTERRUPT") {
           hasNavigatedThisTurnRef.current = false;
+          isReceivingTtsRef.current = false;
           if (rearmTimerRef.current) {
             clearTimeout(rearmTimerRef.current);
             rearmTimerRef.current = null;
           }
           pcmPlayerRef.current?.stop();
+          setIsProcessingSync(false);
           setIsSpeakingSync(false);
           startRecording();
         }
@@ -291,7 +341,7 @@ export function useVoiceSession({
 
     clientRef.current = client;
     client.connect();
-  }, [docId, setIsSpeakingSync, startRecording, stopRecording]);
+  }, [docId, setIsProcessingSync, setIsSpeakingSync, startRecording, stopRecording]);
 
   const disconnect = useCallback(() => {
     if (rearmTimerRef.current) {
@@ -305,8 +355,10 @@ export function useVoiceSession({
     pcmPlayerRef.current?.destroy();
     stopRecording();
     setStatus("disconnected");
+    isReceivingTtsRef.current = false;
+    setIsProcessingSync(false);
     setIsSpeakingSync(false);
-  }, [setIsSpeakingSync, stopRecording]);
+  }, [setIsProcessingSync, setIsSpeakingSync, stopRecording]);
 
   const toggle = useCallback(() => {
     if (status === "connected" || status === "connecting") {
@@ -323,9 +375,11 @@ export function useVoiceSession({
     }
     clientRef.current?.interrupt();
     pcmPlayerRef.current?.stop();
+    isReceivingTtsRef.current = false;
+    setIsProcessingSync(false);
     setIsSpeakingSync(false);
     startRecording();
-  }, [setIsSpeakingSync, startRecording]);
+  }, [setIsProcessingSync, setIsSpeakingSync, startRecording]);
 
   const sendReadingPosition = useCallback((page: number) => {
     clientRef.current?.sendReadingPosition(page);
@@ -342,6 +396,7 @@ export function useVoiceSession({
     isConnected: status === "connected",
     isConnecting: status === "connecting",
     isListening: isStreaming,
+    isProcessing,
     isSpeaking,
     lastCitation,
     lastTranscript: userTranscript,

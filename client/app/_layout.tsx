@@ -32,7 +32,6 @@ function RootNavigation() {
 
       <Stack.Protected guard={hasSeenOnboarding}>
         <Stack.Screen name="(drawer)" />
-        <Stack.Screen name="jenny-demo" />
       </Stack.Protected>
     </Stack>
   );

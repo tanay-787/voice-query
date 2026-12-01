@@ -28,6 +28,10 @@ export interface InterruptEvent {
   type: "INTERRUPT";
 }
 
+export interface BotProcessingEvent {
+  type: "BOT_PROCESSING";
+}
+
 export interface BotStartedSpeakingEvent {
   type: "BOT_STARTED_SPEAKING";
 }
@@ -46,6 +50,7 @@ export type VoiceSessionEvent =
   | NavigatePageEvent
   | TranscriptionEvent
   | InterruptEvent
+  | BotProcessingEvent
   | BotStartedSpeakingEvent
   | BotStoppedSpeakingEvent
   | ErrorEvent;
