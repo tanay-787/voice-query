@@ -5,6 +5,7 @@ import io
 import json
 import re
 import time
+from collections.abc import Callable
 
 import httpx
 import pymupdf as fitz
@@ -125,11 +126,11 @@ CRITICAL INSTRUCTIONS:
    - Use the DOCUMENT STRUCTURAL INDEX and page excerpt headers (=== [PAGE X] ===) to verify page numbers.
    - DO NOT default every takeaway to Page 1 unless the document is literally a single-page document. Distribute citations across the relevant sections and pages (e.g. Page 1 for opening problem/scope, Page 3 for architecture/methods, Page 8 for results/evaluation).
 
-Respond strictly with valid JSON conforming to this schema:
+Respond strictly with valid JSON conforming to this schema (keep "spoken_briefing" immediately after "title"):
 {
   "title": "Document Title",
-  "overview": "Overview text...",
   "spoken_briefing": "Spoken script...",
+  "overview": "Overview text...",
   "key_takeaways": [
     {"point": "Opening problem statement or core thesis...", "page": 1},
     {"point": "Key architectural model or primary mechanism...", "page": 3},
@@ -393,10 +394,35 @@ def build_fallback_briefing(title_hint: str, document_text: str) -> dict:
     }
 
 
+def _extract_completed_json_string(raw: str, key: str) -> str | None:
+    """Extracts and decodes a completed JSON string field while JSON tokens are still streaming."""
+    match = re.search(rf'"{re.escape(key)}"\s*:\s*"', raw)
+    if not match:
+        return None
+    quote_start = match.end() - 1
+    idx = match.end()
+    escaped = False
+    while idx < len(raw):
+        ch = raw[idx]
+        if escaped:
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif ch == '"':
+            try:
+                val = json.loads(raw[quote_start : idx + 1])
+                return val.strip() if isinstance(val, str) and val.strip() else None
+            except Exception:
+                return None
+        idx += 1
+    return None
+
+
 def generate_document_briefing(
     title_hint: str,
     document_text: str,
     pages: list[dict] | None = None,
+    on_spoken_ready: Callable[[str], None] | None = None,
 ) -> dict:
     client = get_azure_client()
 
@@ -428,8 +454,9 @@ def generate_document_briefing(
             f"{preview}"
         )
 
+        spoken_dispatched = False
         try:
-            response = client.complete(
+            response_stream = client.complete(
                 messages=[
                     SystemMessage(content=BRIEFING_SYSTEM_PROMPT),
                     UserMessage(content=prompt),
@@ -437,9 +464,25 @@ def generate_document_briefing(
                 model=AZURE_AI_MODEL,
                 temperature=0.2,
                 max_tokens=700,
+                stream=True,
             )
 
-            raw_json = response.choices[0].message.content
+            chunks: list[str] = []
+            raw_buf = ""
+            for update in response_stream:
+                if not update.choices or not update.choices[0].delta.content:
+                    continue
+                token = update.choices[0].delta.content
+                chunks.append(token)
+                raw_buf += token
+
+                if on_spoken_ready and not spoken_dispatched:
+                    spoken_early = _extract_completed_json_string(raw_buf, "spoken_briefing")
+                    if spoken_early:
+                        spoken_dispatched = True
+                        on_spoken_ready(spoken_early)
+
+            raw_json = "".join(chunks)
             parsed = None
             try:
                 parsed = json.loads(raw_json)
@@ -454,6 +497,8 @@ def generate_document_briefing(
                     parsed["key_takeaways"] = refine_takeaway_citations(
                         parsed["key_takeaways"], pages, page_count
                     )
+                if on_spoken_ready and not spoken_dispatched and parsed.get("spoken_briefing"):
+                    on_spoken_ready(parsed["spoken_briefing"])
                 return parsed
 
         except HttpResponseError as err:

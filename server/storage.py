@@ -32,6 +32,12 @@ def resolve_blob_name(identifier: str) -> str:
     return identifier if identifier.endswith(".pdf") else f"{identifier}.pdf"
 
 
+def get_document_blob_url(identifier: str) -> str:
+    """Returns the deterministic Azure Blob URL for a PDF identifier."""
+    container = get_container_client()
+    return container.get_blob_client(resolve_blob_name(identifier)).url
+
+
 def upload_document_blob(
     identifier: str,
     file_bytes: bytes,
