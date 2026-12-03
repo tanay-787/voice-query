@@ -34,6 +34,7 @@ from storage import (
     delete_briefing_blob,
     delete_document_blob,
     generate_briefing_sas_url,
+    infer_briefing_audio_ext,
     upload_briefing_blob,
 )
 
@@ -480,7 +481,7 @@ def generate_document_briefing(
 def synthesize_briefing_audio(text: str) -> bytes:
     """
     Synthesizes executive briefing text using Azure Speech TTS with JennyNeural (en-US-JennyNeural).
-    Returns 16kHz 16-bit mono PCM RIFF/WAV audio bytes.
+    Returns compact 16kHz 64kbps mono MP3 audio bytes (~5-6x smaller than raw WAV).
     """
     if not AZURE_SPEECH_KEY or not AZURE_SPEECH_REGION:
         raise ValueError("AZURE_SPEECH_KEY or AZURE_SPEECH_REGION is not configured.")
@@ -498,7 +499,7 @@ def synthesize_briefing_audio(text: str) -> bytes:
     headers = {
         "Ocp-Apim-Subscription-Key": AZURE_SPEECH_KEY,
         "Content-Type": "application/ssml+xml",
-        "X-Microsoft-OutputFormat": "riff-16khz-16bit-mono-pcm",
+        "X-Microsoft-OutputFormat": "audio-16khz-64kbitrate-mono-mp3",
         "User-Agent": "VoiceQuery",
     }
     ssml = (
@@ -664,14 +665,15 @@ def clone_document_content(
         def _prepare_briefing_audio() -> str | None:
             if not spoken_script:
                 return None
-            if briefing_int and briefing_int.get("audio_url") and copy_briefing_blob(
-                source_doc_id, target_doc_id
-            ):
-                return generate_briefing_sas_url(target_doc_id)
+            source_url = briefing_int.get("audio_url") if briefing_int else None
+            if source_url:
+                source_ext = infer_briefing_audio_ext(source_url)
+                if copy_briefing_blob(source_doc_id, target_doc_id, ext=source_ext):
+                    return generate_briefing_sas_url(target_doc_id, ext=source_ext)
             with contextlib.suppress(Exception):
                 audio_bytes = synthesize_briefing_audio(spoken_script)
-                upload_briefing_blob(target_doc_id, audio_bytes)
-                return generate_briefing_sas_url(target_doc_id)
+                upload_briefing_blob(target_doc_id, audio_bytes, ext="mp3")
+                return generate_briefing_sas_url(target_doc_id, ext="mp3")
             return None
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:

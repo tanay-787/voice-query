@@ -108,10 +108,11 @@ from document_engine import (
     synthesize_briefing_audio,
 )
 from storage import (
-    briefing_blob_exists,
     delete_document_blob,
+    find_briefing_blob_ext,
     generate_briefing_sas_url,
     generate_sas_url,
+    infer_briefing_audio_ext,
     upload_briefing_blob,
     upload_document_blob,
 )
@@ -345,29 +346,31 @@ async def get_document_briefing_endpoint(doc_id: str, wait: int = 0):
 
         # audio_url is only persisted after upload_briefing_blob succeeds; refresh SAS locally
         # (0ms HMAC signing) and reserve the Azure Blob HEAD check strictly as a recovery fallback.
-        if briefing_item.get("audio_url"):
+        existing_url = briefing_item.get("audio_url")
+        if existing_url:
+            ext = infer_briefing_audio_ext(existing_url)
             with contextlib.suppress(Exception):
-                briefing_item["audio_url"] = generate_briefing_sas_url(doc_id)
+                briefing_item["audio_url"] = generate_briefing_sas_url(doc_id, ext=ext)
             return briefing_item
 
-        has_audio = await asyncio.to_thread(briefing_blob_exists, doc_id)
-        if not has_audio and briefing_item.get("ai_response_text"):
+        audio_ext = await asyncio.to_thread(find_briefing_blob_ext, doc_id)
+        if not audio_ext and briefing_item.get("ai_response_text"):
             try:
                 tts_t0 = time.perf_counter()
                 audio_bytes = await asyncio.to_thread(
                     synthesize_briefing_audio, briefing_item["ai_response_text"]
                 )
-                await asyncio.to_thread(upload_briefing_blob, doc_id, audio_bytes)
+                await asyncio.to_thread(upload_briefing_blob, doc_id, audio_bytes, "mp3")
                 logger.info(
                     f"[Azure TTS] On-demand briefing audio ({time.perf_counter() - tts_t0:.2f}s) -> {doc_id}"
                 )
-                has_audio = True
+                audio_ext = "mp3"
             except Exception as synth_err:
                 logger.warning(f"[Azure TTS] On-demand briefing synthesis failed for {doc_id}: {synth_err}")
 
-        if has_audio:
+        if audio_ext:
             with contextlib.suppress(Exception):
-                briefing_item["audio_url"] = generate_briefing_sas_url(doc_id)
+                briefing_item["audio_url"] = generate_briefing_sas_url(doc_id, ext=audio_ext)
         return briefing_item
 
     existing = await asyncio.to_thread(get_briefing_interaction_cosmos, doc_id)
@@ -493,7 +496,9 @@ def upload_pdf(
         # 3. Upload content-addressed blob to Azure Blob Storage (fatal on failure)
         try:
             blob_t0 = time.perf_counter()
-            blob_url = upload_document_blob(file_hash, file_bytes, filename)
+            blob_url = upload_document_blob(
+                file_hash, file_bytes, filename, skip_exists_check=True
+            )
             blob_uploaded_by_this_req = True
             logger.info(
                 f"[Azure Blob] Uploaded PDF ({time.perf_counter() - blob_t0:.2f}s) -> {filename}"
