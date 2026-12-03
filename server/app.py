@@ -1,11 +1,70 @@
 import asyncio
 import contextlib
+import copy
 import hashlib
 import json
+import os
+import re
+import sys
 import time
 import traceback
 import uuid
 from typing import Annotated, Any
+
+from loguru import logger
+
+_RESET = "\033[0m"
+_DIM = "\033[2m"
+_GREEN = "\033[32m"
+_CYAN = "\033[36m"
+_BOLD = "\033[1m"
+_YELLOW_BOLD = "\033[1;33m"
+_RED_BOLD = "\033[1;31m"
+_LOG_PARTS_RE = re.compile(r"^(\[[^\]]+\])\s+(.+?)(?:(\s+->\s+|:\s+)(.+))?$")
+
+
+def _colorize_log(record: dict[str, Any]) -> str:
+    msg = str(record["message"])
+    level_no = record["level"].no
+
+    if level_no >= 40:
+        return f"{_RED_BOLD}{msg}{_RESET}"
+    if level_no == 30:
+        return f"{_YELLOW_BOLD}{msg}{_RESET}"
+    if msg.startswith("ᓚ"):
+        return f"{_CYAN}{msg}{_RESET}"
+
+    match = _LOG_PARTS_RE.match(msg)
+    if not match:
+        return f"{_BOLD}{msg}{_RESET}"
+
+    service, operation, sep, target = match.groups()
+    line = f"{_GREEN}{service}{_RESET} {_CYAN}{operation}{_RESET}"
+    if sep and target:
+        if sep.startswith(":"):
+            line += f"{_DIM}:{_RESET} {_BOLD}{target}{_RESET}"
+        else:
+            line += f" {_DIM}->{_RESET} {_BOLD}{target}{_RESET}"
+    return line
+
+
+def _log_format(record: dict[str, Any]) -> str:
+    record["extra"]["line"] = _colorize_log(record)
+    return "{extra[line]}\n"
+
+
+def _log_filter(record: dict[str, Any]) -> bool:
+    return "updated settings fields:" not in str(record["message"])
+
+
+logger.remove()
+logger.add(
+    sys.stderr,
+    format=_log_format,
+    level=os.getenv("LOG_LEVEL", "INFO").upper(),
+    filter=_log_filter,
+    colorize=True,
+)
 
 from fastapi import (
     BackgroundTasks,
@@ -58,10 +117,18 @@ from storage import (
 )
 from voice_pipeline import run_voice_session
 
+@contextlib.asynccontextmanager
+async def lifespan(_app: FastAPI):
+    global _main_loop
+    _main_loop = asyncio.get_running_loop()
+    yield
+
+
 app = FastAPI(
     title="VoiceQuery Intelligence Backend",
     description="Spoken Document Intelligence API powered by Azure AI Foundry, Cosmos DB, and Blob Storage.",
     version="1.0.0",
+    lifespan=lifespan,
 )
 
 # Enable standard CORS for mobile and web client access
@@ -167,12 +234,6 @@ _briefing_events: dict[str, asyncio.Event] = {}
 _main_loop: asyncio.AbstractEventLoop | None = None
 
 
-@app.on_event("startup")
-async def startup_event():
-    global _main_loop
-    _main_loop = asyncio.get_running_loop()
-
-
 def _signal_briefing_ready(doc_id: str):
     event = _briefing_events.get(doc_id)
     if event:
@@ -194,7 +255,7 @@ def async_enhance_document_briefing(
     Updates Cosmos DB interaction and signals waiting clients upon completion.
     """
     try:
-        print(f"[BackgroundBriefing] Enhancing AI briefing for '{filename}' ({doc_id})...")
+        logger.info(f"[OpenAI] Generating briefing: {filename} ({doc_id})")
         if not pages:
             pages = get_document_pages(doc_id)
         briefing = generate_document_briefing(filename, full_text, pages=pages)
@@ -210,11 +271,11 @@ def async_enhance_document_briefing(
                 audio_bytes = synthesize_briefing_audio(spoken_script)
                 upload_briefing_blob(doc_id, audio_bytes)
                 audio_url = generate_briefing_sas_url(doc_id)
-                print(
-                    f"[BackgroundBriefing] Synthesized and uploaded briefing audio for {doc_id} ({len(audio_bytes)} bytes)"
+                logger.info(
+                    f"[Azure TTS] Synthesized briefing ({len(audio_bytes)} bytes): {doc_id}"
                 )
             except Exception as audio_err:
-                print(f"[BackgroundBriefing] Warning: Failed to synthesize briefing audio: {audio_err}")
+                logger.warning(f"[Azure TTS] Briefing synthesis failed: {audio_err}")
 
         now = time.time()
         enhanced_interaction = {
@@ -241,9 +302,9 @@ def async_enhance_document_briefing(
                 doc["name"] = briefing["title"]
                 doc["updated_at"] = now
                 save_document_cosmos(doc)
-        print(f"[BackgroundBriefing] Successfully updated briefing for {doc_id}")
+        logger.info(f"[Cosmos DB] Saved briefing: {doc_id}")
     except Exception as e:
-        print(f"[BackgroundBriefing] Error enhancing briefing for {doc_id}: {e}")
+        logger.error(f"[FastAPI] Briefing background task failed for {doc_id}: {e}")
     finally:
         _signal_briefing_ready(doc_id)
 
@@ -259,6 +320,13 @@ async def get_document_briefing_endpoint(doc_id: str, wait: int = 0):
         if not briefing_item.get("spoken_briefing") and briefing_item.get("ai_response_text"):
             briefing_item["spoken_briefing"] = briefing_item["ai_response_text"]
 
+        # audio_url is only persisted after upload_briefing_blob succeeds; refresh SAS locally
+        # (0ms HMAC signing) and reserve the Azure Blob HEAD check strictly as a recovery fallback.
+        if briefing_item.get("audio_url"):
+            with contextlib.suppress(Exception):
+                briefing_item["audio_url"] = generate_briefing_sas_url(doc_id)
+            return briefing_item
+
         has_audio = await asyncio.to_thread(briefing_blob_exists, doc_id)
         if not has_audio and briefing_item.get("ai_response_text"):
             try:
@@ -268,7 +336,7 @@ async def get_document_briefing_endpoint(doc_id: str, wait: int = 0):
                 await asyncio.to_thread(upload_briefing_blob, doc_id, audio_bytes)
                 has_audio = True
             except Exception as synth_err:
-                print(f"[Briefing] Failed on-demand audio synthesis for {doc_id}: {synth_err}")
+                logger.warning(f"[Azure TTS] On-demand briefing synthesis failed for {doc_id}: {synth_err}")
 
         if has_audio:
             with contextlib.suppress(Exception):
@@ -364,23 +432,23 @@ def upload_pdf(
                 }
 
         # 2. Extract pages and text
-        print(f"[Upload] Extracting PDF pages from {filename}...")
+        logger.info(f"[PyMuPDF] Extracting pages: {filename}")
         full_text, pages, page_count = extract_pdf_pages(file_bytes)
         if not full_text.strip():
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Could not extract readable text from PDF",
             )
-        print(f"[Upload] Extracted {page_count} pages ({len(full_text)} characters) from {filename}")
+        logger.info(f"[PyMuPDF] Extracted ({page_count}p, {len(full_text)} chars): {filename}")
 
         # 3. Upload content-addressed blob to Azure Blob Storage (fatal on failure)
         try:
-            print(f"[Upload] Uploading {filename} to Azure Blob Storage...")
+            logger.info(f"[Azure Blob] Uploading: {filename}")
             blob_url = upload_document_blob(file_hash, file_bytes, filename)
             blob_uploaded_by_this_req = True
-            print(f"[Upload] Blob upload complete: {blob_url}")
+            logger.info("[Azure Blob] Upload complete")
         except Exception as storage_err:
-            print(f"[Upload] Storage upload failed: {storage_err}")
+            logger.error(f"[Azure Blob] Upload failed: {storage_err}")
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail=f"Failed to upload document to storage: {storage_err!s}",
@@ -390,7 +458,7 @@ def upload_pdf(
         initial_briefing = build_fallback_briefing(filename, full_text)
 
         # 5. Persist document metadata and bundled pages to Cosmos DB
-        print(f"[Upload] Saving document metadata and {len(pages)} pages to Cosmos DB...")
+        logger.info(f"[Cosmos DB] Saving {len(pages)} pages: {filename}")
         saved = save_document_and_pages(
             doc_id=canonical_id,
             title=initial_briefing.get("title", filename),
@@ -407,7 +475,7 @@ def upload_pdf(
         background_tasks.add_task(
             async_enhance_document_briefing, canonical_id, filename, full_text, pages
         )
-        print(f"[Upload] Fast-path ingestion complete in <400ms for {filename} (doc_id={canonical_id})")
+        logger.info(f"[FastAPI] Ingestion complete (<400ms): {canonical_id}")
 
         return {
             "success": True,
@@ -426,7 +494,7 @@ def upload_pdf(
             delete_document_blob(file_hash)
         raise
     except Exception as e:
-        print(f"[Upload] Fatal error processing PDF '{file.filename}': {e}")
+        logger.error(f"[FastAPI] Upload failed for '{file.filename}': {e}")
         traceback.print_exc()
         if (
             blob_uploaded_by_this_req
@@ -695,12 +763,20 @@ async def voice_session_endpoint(websocket: WebSocket, doc_id: str, page: int = 
     try:
         await run_voice_session(websocket, doc_id, initial_page=page)
     except WebSocketDisconnect:
-        print(f"[VoiceEndpoint] WebSocket disconnected cleanly for doc_id={doc_id}")
+        logger.info(f"[FastAPI] WebSocket disconnected: {doc_id}")
     except Exception as e:
-        print(f"[VoiceEndpoint] Error in voice session for doc_id={doc_id}: {e}")
+        logger.error(f"[FastAPI] WebSocket error (doc_id={doc_id}): {e}")
 
 
 if __name__ == "__main__":
     import uvicorn
+    import uvicorn.config
 
-    uvicorn.run("app:app", host="0.0.0.0", port=PORT, reload=DEBUG)
+    log_config = copy.deepcopy(uvicorn.config.LOGGING_CONFIG)
+    log_config["formatters"]["default"]["fmt"] = "%(message)s"
+    log_config["formatters"]["default"]["use_colors"] = True
+    log_config["formatters"]["access"]["fmt"] = '%(client_addr)s - "%(request_line)s" %(status_code)s'
+    log_config["formatters"]["access"]["use_colors"] = True
+    reload_enabled = DEBUG and os.getenv("RELOAD", "true").lower() != "false"
+
+    uvicorn.run("app:app", host="0.0.0.0", port=PORT, reload=reload_enabled, log_config=log_config)
