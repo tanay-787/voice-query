@@ -116,13 +116,7 @@ export interface IngestDocumentResponse {
     file_hash?: string;
     blob_url?: string;
   };
-  briefing?: {
-    id: string;
-    type: string;
-    ai_response_text: string;
-    overview?: string;
-    key_takeaways?: Array<{ point?: string; page?: number }>;
-  };
+  briefing?: DocumentBriefing;
 }
 
 /**

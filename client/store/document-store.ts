@@ -7,6 +7,7 @@ import {
   updateDocumentProgress as repoUpdateProgress,
   updateDocumentLastOpened,
   updateDocumentSyncStatus,
+  saveDocumentBriefingLocal,
   deleteDocumentRecord,
   getActiveDocId,
   setActiveDocId,
@@ -171,6 +172,19 @@ export const useDocumentStore = create<DocumentStore>((set, get) => ({
       await updateDocumentSyncStatus(id, "synced", serverDocId);
       if (serverPageCount && serverPageCount > 0) {
         await repoUpdateProgress(id, doc.currentPage, serverPageCount);
+      }
+
+      // Persist completed briefing returned by ingest/clone so useDocumentBriefing resolves in 0ms
+      const serverBriefing = response.briefing;
+      const serverSpoken =
+        serverBriefing?.spoken_briefing || serverBriefing?.ai_response_text;
+      if (
+        serverBriefing &&
+        serverBriefing.status === "completed" &&
+        serverSpoken &&
+        serverBriefing.audio_url
+      ) {
+        await saveDocumentBriefingLocal(serverDocId, serverBriefing);
       }
 
       set((state) => ({
