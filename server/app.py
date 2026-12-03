@@ -1,4 +1,5 @@
 import asyncio
+import concurrent.futures
 import contextlib
 import copy
 import hashlib
@@ -6,6 +7,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 import traceback
 import uuid
@@ -108,10 +110,12 @@ from document_engine import (
     synthesize_briefing_audio,
 )
 from storage import (
+    delete_briefing_blob,
     delete_document_blob,
     find_briefing_blob_ext,
     generate_briefing_sas_url,
     generate_sas_url,
+    get_document_blob_url,
     infer_briefing_audio_ext,
     upload_briefing_blob,
     upload_document_blob,
@@ -233,6 +237,7 @@ def health():
 
 _briefing_events: dict[str, asyncio.Event] = {}
 _main_loop: asyncio.AbstractEventLoop | None = None
+_briefing_executor = concurrent.futures.ThreadPoolExecutor(max_workers=6)
 
 
 def _signal_briefing_ready(doc_id: str):
@@ -249,20 +254,62 @@ def async_enhance_document_briefing(
     filename: str,
     full_text: str,
     pages: list[dict] | None = None,
+    persisted_event: threading.Event | None = None,
+    aborted_event: threading.Event | None = None,
 ):
     """
-    Background worker that runs the full LLM executive briefing extraction
-    and synthesizes Jenny audio without holding the client's HTTP upload connection open.
-    Updates Cosmos DB interaction and signals waiting clients upon completion.
+    Runs LLM streaming briefing extraction in parallel with PDF ingestion and overlaps
+    Azure TTS synthesis + Blob upload as soon as 'spoken_briefing' finishes streaming.
+    Waits on persisted_event before committing Cosmos DB so initial ingestion never overwrites it.
     """
     task_t0 = time.perf_counter()
+    audio_future: concurrent.futures.Future[str | None] | None = None
+    audio_started_lock = threading.Lock()
+    audio_url: str | None = None
+
+    def _synthesize_and_upload_audio(script: str) -> str | None:
+        if aborted_event and aborted_event.is_set():
+            return None
+        try:
+            tts_t0 = time.perf_counter()
+            audio_bytes = synthesize_briefing_audio(script)
+            tts_s = time.perf_counter() - tts_t0
+            logger.info(
+                f"[Azure TTS] Synthesized briefing ({tts_s:.2f}s) -> {len(audio_bytes) // 1024} KB"
+            )
+            if aborted_event and aborted_event.is_set():
+                return None
+            blob_t0 = time.perf_counter()
+            upload_briefing_blob(doc_id, audio_bytes, ext="mp3")
+            url = generate_briefing_sas_url(doc_id, ext="mp3")
+            blob_s = time.perf_counter() - blob_t0
+            logger.info(
+                f"[Azure Blob] Uploaded briefing audio ({blob_s:.2f}s) -> {doc_id}"
+            )
+            return url
+        except Exception as audio_err:
+            logger.warning(f"[Azure TTS] Briefing synthesis failed: {audio_err}")
+            return None
+
+    def _on_spoken_ready(script: str):
+        nonlocal audio_future
+        with audio_started_lock:
+            if audio_future is None and script and not (aborted_event and aborted_event.is_set()):
+                logger.info(f"[Azure TTS] Early stream overlap started -> {doc_id}")
+                audio_future = _briefing_executor.submit(_synthesize_and_upload_audio, script)
+
     try:
         logger.info(f"[OpenAI] Generating briefing ({AZURE_AI_MODEL}) -> {doc_id}")
         if not pages:
             pages = get_document_pages(doc_id)
 
         llm_t0 = time.perf_counter()
-        briefing = generate_document_briefing(filename, full_text, pages=pages)
+        briefing = generate_document_briefing(
+            filename,
+            full_text,
+            pages=pages,
+            on_spoken_ready=_on_spoken_ready,
+        )
         llm_s = time.perf_counter() - llm_t0
 
         citations = []
@@ -275,25 +322,18 @@ def async_enhance_document_briefing(
             f"[OpenAI] Briefing JSON ready ({llm_s:.2f}s) -> {len(spoken_script)} chars, {len(citations)} citations"
         )
 
-        audio_url = None
+        # Ensure audio started if fallback briefing bypassed stream callback
         if spoken_script:
-            try:
-                tts_t0 = time.perf_counter()
-                audio_bytes = synthesize_briefing_audio(spoken_script)
-                tts_s = time.perf_counter() - tts_t0
-                logger.info(
-                    f"[Azure TTS] Synthesized briefing ({tts_s:.2f}s) -> {len(audio_bytes) // 1024} KB"
-                )
+            _on_spoken_ready(spoken_script)
+        if audio_future is not None:
+            audio_url = audio_future.result()
 
-                blob_t0 = time.perf_counter()
-                upload_briefing_blob(doc_id, audio_bytes)
-                audio_url = generate_briefing_sas_url(doc_id)
-                blob_s = time.perf_counter() - blob_t0
-                logger.info(
-                    f"[Azure Blob] Uploaded briefing audio ({blob_s:.2f}s) -> {doc_id}"
-                )
-            except Exception as audio_err:
-                logger.warning(f"[Azure TTS] Briefing synthesis failed: {audio_err}")
+        # Guarantee initial save_document_and_pages finished before saving 'completed'
+        if persisted_event is not None:
+            persisted_event.wait(timeout=30.0)
+        if aborted_event and aborted_event.is_set():
+            logger.warning(f"[FastAPI] Briefing worker aborted after upload failure -> {doc_id}")
+            return
 
         cosmos_t0 = time.perf_counter()
         now = time.time()
@@ -313,21 +353,34 @@ def async_enhance_document_briefing(
             "created_at": now,
             "updated_at": now,
         }
-        save_interaction_cosmos(enhanced_interaction)
 
         if briefing.get("title") and briefing["title"] != filename:
-            doc = get_document(doc_id)
-            if doc:
-                doc["name"] = briefing["title"]
-                doc["updated_at"] = now
-                save_document_cosmos(doc)
+            def _update_title():
+                doc = get_document(doc_id)
+                if doc:
+                    doc["name"] = briefing["title"]
+                    doc["updated_at"] = now
+                    save_document_cosmos(doc)
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                f_int = pool.submit(save_interaction_cosmos, enhanced_interaction)
+                f_doc = pool.submit(_update_title)
+                f_int.result()
+                f_doc.result()
+        else:
+            save_interaction_cosmos(enhanced_interaction)
+
         cosmos_s = time.perf_counter() - cosmos_t0
         logger.info(f"[Cosmos DB] Saved briefing ({cosmos_s:.2f}s) -> {doc_id}")
     except Exception as e:
         logger.error(f"[FastAPI] Briefing background task failed for {doc_id}: {e}")
     finally:
-        total_s = time.perf_counter() - task_t0
-        logger.info(f"[FastAPI] Briefing ready ({total_s:.2f}s) -> {doc_id}")
+        if aborted_event and aborted_event.is_set():
+            with contextlib.suppress(Exception):
+                delete_briefing_blob(doc_id)
+        else:
+            total_s = time.perf_counter() - task_t0
+            logger.info(f"[FastAPI] Briefing ready ({total_s:.2f}s) -> {doc_id}")
         _signal_briefing_ready(doc_id)
 
 
@@ -493,47 +546,78 @@ def upload_pdf(
             f"[PyMuPDF] Extracted {page_count}p ({len(full_text)} chars, {time.perf_counter() - extract_t0:.2f}s) -> {filename}"
         )
 
-        # 3. Upload content-addressed blob to Azure Blob Storage (fatal on failure)
-        try:
-            blob_t0 = time.perf_counter()
-            blob_url = upload_document_blob(
+        # 3-6: Run PDF Blob upload, Cosmos persistence, AND OpenAI/TTS briefing concurrently
+        # as soon as PyMuPDF finishes (eliminates waiting 3-4s before AI starts).
+        predicted_blob_url = get_document_blob_url(file_hash)
+        initial_briefing = build_fallback_briefing(filename, full_text)
+        persisted_event = threading.Event()
+        aborted_event = threading.Event()
+
+        _briefing_executor.submit(
+            async_enhance_document_briefing,
+            canonical_id,
+            filename,
+            full_text,
+            pages,
+            persisted_event,
+            aborted_event,
+        )
+
+        def _upload_pdf_task() -> str:
+            t0 = time.perf_counter()
+            url = upload_document_blob(
                 file_hash, file_bytes, filename, skip_exists_check=True
             )
-            blob_uploaded_by_this_req = True
             logger.info(
-                f"[Azure Blob] Uploaded PDF ({time.perf_counter() - blob_t0:.2f}s) -> {filename}"
+                f"[Azure Blob] Uploaded PDF ({time.perf_counter() - t0:.2f}s) -> {filename}"
             )
-        except Exception as storage_err:
-            logger.error(f"[Azure Blob] Upload failed: {storage_err}")
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"Failed to upload document to storage: {storage_err!s}",
+            return url
+
+        def _save_cosmos_task() -> dict:
+            t0 = time.perf_counter()
+            res = save_document_and_pages(
+                doc_id=canonical_id,
+                title=initial_briefing.get("title", filename),
+                source_type="pdf",
+                page_count=page_count,
+                pages=pages,
+                briefing=initial_briefing,
+                file_hash=file_hash,
+                blob_url=predicted_blob_url,
+                file_size=len(file_bytes),
             )
+            logger.info(
+                f"[Cosmos DB] Saved {len(pages)} pages ({time.perf_counter() - t0:.2f}s) -> {canonical_id}"
+            )
+            return res
 
-        # 4. Generate instant deterministic briefing for sub-second client response
-        initial_briefing = build_fallback_briefing(filename, full_text)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ingest_pool:
+            blob_future = ingest_pool.submit(_upload_pdf_task)
+            cosmos_future = ingest_pool.submit(_save_cosmos_task)
 
-        # 5. Persist document metadata and bundled pages to Cosmos DB
-        cosmos_t0 = time.perf_counter()
-        saved = save_document_and_pages(
-            doc_id=canonical_id,
-            title=initial_briefing.get("title", filename),
-            source_type="pdf",
-            page_count=page_count,
-            pages=pages,
-            briefing=initial_briefing,
-            file_hash=file_hash,
-            blob_url=blob_url,
-            file_size=len(file_bytes),
-        )
-        logger.info(
-            f"[Cosmos DB] Saved {len(pages)} pages ({time.perf_counter() - cosmos_t0:.2f}s) -> {canonical_id}"
-        )
+            try:
+                blob_future.result()
+                blob_uploaded_by_this_req = True
+            except Exception as storage_err:
+                aborted_event.set()
+                persisted_event.set()
+                with contextlib.suppress(Exception):
+                    cosmos_future.result()
+                    delete_document(canonical_id)
+                logger.error(f"[Azure Blob] Upload failed: {storage_err}")
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail=f"Failed to upload document to storage: {storage_err!s}",
+                )
 
-        # 6. Queue background LLM enrichment without blocking the upload response
-        background_tasks.add_task(
-            async_enhance_document_briefing, canonical_id, filename, full_text, pages
-        )
+            try:
+                saved = cosmos_future.result()
+            except Exception:
+                aborted_event.set()
+                persisted_event.set()
+                raise
+
+        persisted_event.set()
         logger.info(
             f"[FastAPI] Ingestion complete ({time.perf_counter() - upload_t0:.2f}s) -> {canonical_id}"
         )
