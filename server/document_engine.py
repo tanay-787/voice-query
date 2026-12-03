@@ -63,7 +63,7 @@ def extract_pdf_pages(file_bytes: bytes) -> tuple[str, list[dict], int]:
         full_text = "\n\n".join(full_text_parts)
         return full_text, pages, page_count
     except Exception as err:
-        print(f"[Extractor] PyMuPDF extraction failed, falling back to pypdf: {err}")
+        print(f"[PyMuPDF] Extraction failed, falling back to pypdf: {err}")
         reader = PdfReader(io.BytesIO(file_bytes))
         page_count = len(reader.pages)
         pages = []
@@ -111,17 +111,14 @@ BRIEFING_SYSTEM_PROMPT = """You are an Executive Document Intelligence Analyst.
 Analyze the provided document and produce a structured JSON response.
 
 CRITICAL INSTRUCTIONS:
-1. "spoken_briefing": Write a 30 to 45-second audio briefing script intended to be read aloud via Text-to-Speech immediately upon opening.
+1. "spoken_briefing": Write a crisp 20 to 25-second (~55-75 words) spoken intro intended to be read aloud via Text-to-Speech immediately upon opening.
    - Do NOT use any markdown, bullet points, headers, asterisks, or citations in "spoken_briefing".
-   - It must sound natural, confident, and professional when spoken aloud.
-   - Highlight the 2-3 most critical points, surprising clauses, or vital takeaways.
-   - Conclude with a conversational prompt suggesting what the user might want to explore.
-2. "overview": A concise 2-3 sentence high-level summary.
-3. "key_takeaways": Array of 3 to 5 objects: [{"point": "Takeaway description", "page": <page_number>}].
+   - Keep it punchy, natural, and conversational: highlight the 2 most vital points and end with a brief question/prompt inviting the user to explore.
+2. "overview": A concise 2-sentence high-level summary.
+3. "key_takeaways": Array of 3 to 4 crisp objects: [{"point": "Takeaway description", "page": <page_number>}].
    - CRITICAL CITATION ACCURACY: Cite the EXACT page number where each specific concept, architecture diagram, methodology, formula, table, or finding appears.
    - Use the DOCUMENT STRUCTURAL INDEX and page excerpt headers (=== [PAGE X] ===) to verify page numbers.
    - DO NOT default every takeaway to Page 1 unless the document is literally a single-page document. Distribute citations across the relevant sections and pages (e.g. Page 1 for opening problem/scope, Page 3 for architecture/methods, Page 8 for results/evaluation).
-4. "definitions": Array of objects: [{"term": "Term Name", "definition": "Clear explanation"}].
 
 Respond strictly with valid JSON conforming to this schema:
 {
@@ -132,8 +129,7 @@ Respond strictly with valid JSON conforming to this schema:
     {"point": "Opening problem statement or core thesis...", "page": 1},
     {"point": "Key architectural model or primary mechanism...", "page": 3},
     {"point": "Core empirical results, benchmarks, or key conclusions...", "page": 8}
-  ],
-  "definitions": [{"term": "...", "definition": "..."}]
+  ]
 }
 """
 
@@ -435,7 +431,7 @@ def generate_document_briefing(
                 ],
                 model=AZURE_AI_MODEL,
                 temperature=0.2,
-                max_tokens=1400,
+                max_tokens=700,
             )
 
             raw_json = response.choices[0].message.content
@@ -462,19 +458,19 @@ def generate_document_briefing(
             if is_rate_limit:
                 wait_time = (attempt_idx + 1) * 3
                 print(
-                    f"[Briefing] Azure AI rate limited (attempt {attempt_idx + 1}/{len(attempts)}). "
+                    f"[OpenAI] Rate limited (attempt {attempt_idx + 1}/{len(attempts)}). "
                     f"Backing off for {wait_time}s..."
                 )
                 time.sleep(wait_time)
                 continue
-            print(f"[Briefing] Azure AI HTTP error: {err}")
+            print(f"[OpenAI] HTTP error: {err}")
             break
         except Exception as e:
-            print(f"[Briefing] Unexpected error generating briefing: {e}")
+            print(f"[OpenAI] Unexpected error generating briefing: {e}")
             break
 
     # If all attempts exhausted or rate-limited, synthesize a clean fallback briefing
-    print(f"[Briefing] Falling back to deterministic briefing for '{title_hint}'")
+    print(f"[FastAPI] Using deterministic briefing fallback for '{title_hint}'")
     return build_fallback_briefing(title_hint, document_text)
 
 
