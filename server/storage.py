@@ -76,7 +76,7 @@ def delete_document_blob(identifier: str) -> bool:
             return True
         return False
     except Exception as e:
-        print(f"[Storage] Failed to delete blob {identifier}: {e}")
+        print(f"[Azure Blob] Failed to delete blob {identifier}: {e}")
         return False
 
 
@@ -162,7 +162,7 @@ def delete_briefing_blob(identifier: str) -> bool:
             return True
         return False
     except Exception as e:
-        print(f"[Storage] Failed to delete briefing blob {identifier}: {e}")
+        print(f"[Azure Blob] Failed to delete briefing blob {identifier}: {e}")
         return False
 
 
@@ -176,5 +176,24 @@ def briefing_blob_exists(identifier: str) -> bool:
         blob_client = container.get_blob_client(blob_name)
         return blob_client.exists()
     except Exception as e:
-        print(f"[Storage] Failed to check briefing blob existence {identifier}: {e}")
+        print(f"[Azure Blob] Failed to check briefing blob existence {identifier}: {e}")
+        return False
+
+
+def copy_briefing_blob(source_identifier: str, target_identifier: str) -> bool:
+    """
+    Copies an existing briefing audio blob server-side inside Azure Blob Storage
+    without downloading bytes or re-synthesizing via Azure Speech TTS.
+    Returns True if copied cleanly, False if missing/failed so caller can fall back.
+    """
+    try:
+        source_sas_url = generate_briefing_sas_url(source_identifier, expiry_hours=1)
+        container = get_container_client()
+        target_blob = container.get_blob_client(resolve_briefing_blob_name(target_identifier))
+        copy_props = target_blob.start_copy_from_url(source_sas_url)
+        return copy_props.get("copy_status") == "success"
+    except Exception as e:
+        print(
+            f"[Azure Blob] Server-side briefing copy failed ({source_identifier} -> {target_identifier}): {e}"
+        )
         return False
