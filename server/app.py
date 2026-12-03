@@ -84,7 +84,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from config import DEBUG, PORT
+from config import AZURE_AI_MODEL, DEBUG, PORT
 from cosmos_db import (
     count_documents_by_hash_cosmos,
     get_briefing_interaction_cosmos,
@@ -254,29 +254,47 @@ def async_enhance_document_briefing(
     and synthesizes Jenny audio without holding the client's HTTP upload connection open.
     Updates Cosmos DB interaction and signals waiting clients upon completion.
     """
+    task_t0 = time.perf_counter()
     try:
-        logger.info(f"[OpenAI] Generating briefing: {filename} ({doc_id})")
+        logger.info(f"[OpenAI] Generating briefing ({AZURE_AI_MODEL}) -> {doc_id}")
         if not pages:
             pages = get_document_pages(doc_id)
+
+        llm_t0 = time.perf_counter()
         briefing = generate_document_briefing(filename, full_text, pages=pages)
+        llm_s = time.perf_counter() - llm_t0
+
         citations = []
         for item in briefing.get("key_takeaways", []):
             if isinstance(item, dict) and "page" in item:
                 citations.append({"page": item["page"]})
 
         spoken_script = briefing.get("spoken_briefing", "")
+        logger.info(
+            f"[OpenAI] Briefing JSON ready ({llm_s:.2f}s) -> {len(spoken_script)} chars, {len(citations)} citations"
+        )
+
         audio_url = None
         if spoken_script:
             try:
+                tts_t0 = time.perf_counter()
                 audio_bytes = synthesize_briefing_audio(spoken_script)
+                tts_s = time.perf_counter() - tts_t0
+                logger.info(
+                    f"[Azure TTS] Synthesized briefing ({tts_s:.2f}s) -> {len(audio_bytes) // 1024} KB"
+                )
+
+                blob_t0 = time.perf_counter()
                 upload_briefing_blob(doc_id, audio_bytes)
                 audio_url = generate_briefing_sas_url(doc_id)
+                blob_s = time.perf_counter() - blob_t0
                 logger.info(
-                    f"[Azure TTS] Synthesized briefing ({len(audio_bytes)} bytes): {doc_id}"
+                    f"[Azure Blob] Uploaded briefing audio ({blob_s:.2f}s) -> {doc_id}"
                 )
             except Exception as audio_err:
                 logger.warning(f"[Azure TTS] Briefing synthesis failed: {audio_err}")
 
+        cosmos_t0 = time.perf_counter()
         now = time.time()
         enhanced_interaction = {
             "id": f"int_{doc_id}_briefing",
@@ -302,10 +320,13 @@ def async_enhance_document_briefing(
                 doc["name"] = briefing["title"]
                 doc["updated_at"] = now
                 save_document_cosmos(doc)
-        logger.info(f"[Cosmos DB] Saved briefing: {doc_id}")
+        cosmos_s = time.perf_counter() - cosmos_t0
+        logger.info(f"[Cosmos DB] Saved briefing ({cosmos_s:.2f}s) -> {doc_id}")
     except Exception as e:
         logger.error(f"[FastAPI] Briefing background task failed for {doc_id}: {e}")
     finally:
+        total_s = time.perf_counter() - task_t0
+        logger.info(f"[FastAPI] Briefing ready ({total_s:.2f}s) -> {doc_id}")
         _signal_briefing_ready(doc_id)
 
 
@@ -316,6 +337,8 @@ async def get_document_briefing_endpoint(doc_id: str, wait: int = 0):
     If wait > 0 and the briefing is still generating, holds the request
     (long polling up to `wait` seconds) until generation finishes.
     """
+    poll_t0 = time.perf_counter()
+
     async def _ensure_briefing_audio(briefing_item: dict) -> dict:
         if not briefing_item.get("spoken_briefing") and briefing_item.get("ai_response_text"):
             briefing_item["spoken_briefing"] = briefing_item["ai_response_text"]
@@ -330,10 +353,14 @@ async def get_document_briefing_endpoint(doc_id: str, wait: int = 0):
         has_audio = await asyncio.to_thread(briefing_blob_exists, doc_id)
         if not has_audio and briefing_item.get("ai_response_text"):
             try:
+                tts_t0 = time.perf_counter()
                 audio_bytes = await asyncio.to_thread(
                     synthesize_briefing_audio, briefing_item["ai_response_text"]
                 )
                 await asyncio.to_thread(upload_briefing_blob, doc_id, audio_bytes)
+                logger.info(
+                    f"[Azure TTS] On-demand briefing audio ({time.perf_counter() - tts_t0:.2f}s) -> {doc_id}"
+                )
                 has_audio = True
             except Exception as synth_err:
                 logger.warning(f"[Azure TTS] On-demand briefing synthesis failed for {doc_id}: {synth_err}")
@@ -345,21 +372,32 @@ async def get_document_briefing_endpoint(doc_id: str, wait: int = 0):
 
     existing = await asyncio.to_thread(get_briefing_interaction_cosmos, doc_id)
     if existing and existing.get("status") == "completed":
+        logger.info(
+            f"[FastAPI] Briefing cache hit ({time.perf_counter() - poll_t0:.2f}s) -> {doc_id}"
+        )
         return await _ensure_briefing_audio(existing)
 
     if wait > 0:
+        wait_limit = min(wait, 30)
+        logger.info(f"[FastAPI] Briefing long-poll waiting (up to {wait_limit}s) -> {doc_id}")
         event = _briefing_events.setdefault(doc_id, asyncio.Event())
         with contextlib.suppress(asyncio.TimeoutError):
-            await asyncio.wait_for(event.wait(), timeout=min(wait, 30))
+            await asyncio.wait_for(event.wait(), timeout=wait_limit)
 
         briefing = await asyncio.to_thread(get_briefing_interaction_cosmos, doc_id)
         if briefing and briefing.get("status") == "completed":
+            logger.info(
+                f"[FastAPI] Briefing long-poll resolved ({time.perf_counter() - poll_t0:.2f}s) -> {doc_id}"
+            )
             return await _ensure_briefing_audio(briefing)
 
     doc = await asyncio.to_thread(get_document, doc_id)
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
 
+    logger.info(
+        f"[FastAPI] Briefing still analyzing ({time.perf_counter() - poll_t0:.2f}s) -> {doc_id}"
+    )
     return JSONResponse(
         status_code=status.HTTP_202_ACCEPTED,
         content={"status": "analyzing", "document_id": doc_id},
@@ -389,6 +427,7 @@ def upload_pdf(
     canonical_id = id or client_doc_id or f"doc_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
     filename = file.filename or "document.pdf"
 
+    upload_t0 = time.perf_counter()
     blob_uploaded_by_this_req = False
     file_hash = None
 
@@ -398,6 +437,7 @@ def upload_pdf(
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail="Uploaded file is empty"
             )
+        logger.info(f"[FastAPI] Upload received ({len(file_bytes) // 1024} KB) -> {filename}")
 
         # 1. Compute SHA-256 checksum for instant deduplication
         file_hash = calculate_sha256(file_bytes)
@@ -408,6 +448,9 @@ def upload_pdf(
                 existing_interactions = get_document_interactions(existing["id"])
                 briefing = next(
                     (i for i in existing_interactions if i.get("type") == "briefing"), None
+                )
+                logger.info(
+                    f"[Cosmos DB] Deduplicated PDF ({time.perf_counter() - upload_t0:.2f}s) -> {canonical_id}"
                 )
                 return {
                     "success": True,
@@ -423,6 +466,10 @@ def upload_pdf(
                     filename=file.filename,
                     file_hash=file_hash,
                     file_size=len(file_bytes),
+                    source_doc=existing,
+                )
+                logger.info(
+                    f"[Cosmos DB] Cloned duplicate PDF ({time.perf_counter() - upload_t0:.2f}s) -> {canonical_id}"
                 )
                 return {
                     "success": True,
@@ -432,21 +479,25 @@ def upload_pdf(
                 }
 
         # 2. Extract pages and text
-        logger.info(f"[PyMuPDF] Extracting pages: {filename}")
+        extract_t0 = time.perf_counter()
         full_text, pages, page_count = extract_pdf_pages(file_bytes)
         if not full_text.strip():
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Could not extract readable text from PDF",
             )
-        logger.info(f"[PyMuPDF] Extracted ({page_count}p, {len(full_text)} chars): {filename}")
+        logger.info(
+            f"[PyMuPDF] Extracted {page_count}p ({len(full_text)} chars, {time.perf_counter() - extract_t0:.2f}s) -> {filename}"
+        )
 
         # 3. Upload content-addressed blob to Azure Blob Storage (fatal on failure)
         try:
-            logger.info(f"[Azure Blob] Uploading: {filename}")
+            blob_t0 = time.perf_counter()
             blob_url = upload_document_blob(file_hash, file_bytes, filename)
             blob_uploaded_by_this_req = True
-            logger.info("[Azure Blob] Upload complete")
+            logger.info(
+                f"[Azure Blob] Uploaded PDF ({time.perf_counter() - blob_t0:.2f}s) -> {filename}"
+            )
         except Exception as storage_err:
             logger.error(f"[Azure Blob] Upload failed: {storage_err}")
             raise HTTPException(
@@ -458,7 +509,7 @@ def upload_pdf(
         initial_briefing = build_fallback_briefing(filename, full_text)
 
         # 5. Persist document metadata and bundled pages to Cosmos DB
-        logger.info(f"[Cosmos DB] Saving {len(pages)} pages: {filename}")
+        cosmos_t0 = time.perf_counter()
         saved = save_document_and_pages(
             doc_id=canonical_id,
             title=initial_briefing.get("title", filename),
@@ -470,12 +521,17 @@ def upload_pdf(
             blob_url=blob_url,
             file_size=len(file_bytes),
         )
+        logger.info(
+            f"[Cosmos DB] Saved {len(pages)} pages ({time.perf_counter() - cosmos_t0:.2f}s) -> {canonical_id}"
+        )
 
-        # 6. Queue background LLM enrichment so client upload finishes in <400ms!
+        # 6. Queue background LLM enrichment without blocking the upload response
         background_tasks.add_task(
             async_enhance_document_briefing, canonical_id, filename, full_text, pages
         )
-        logger.info(f"[FastAPI] Ingestion complete (<400ms): {canonical_id}")
+        logger.info(
+            f"[FastAPI] Ingestion complete ({time.perf_counter() - upload_t0:.2f}s) -> {canonical_id}"
+        )
 
         return {
             "success": True,

@@ -1,3 +1,4 @@
+import concurrent.futures
 import contextlib
 import hashlib
 import io
@@ -9,6 +10,7 @@ import httpx
 import pymupdf as fitz
 from azure.ai.inference.models import SystemMessage, UserMessage
 from azure.core.exceptions import HttpResponseError
+from loguru import logger
 from pypdf import PdfReader
 
 from config import AZURE_AI_MODEL, AZURE_SPEECH_KEY, AZURE_SPEECH_REGION
@@ -17,6 +19,7 @@ from cosmos_db import (
     delete_document_cosmos,
     delete_document_pages_cosmos,
     delete_interactions_cosmos,
+    get_briefing_interaction_cosmos,
     get_document_by_hash_cosmos,
     get_document_cosmos,
     get_document_pages_cosmos,
@@ -27,6 +30,7 @@ from cosmos_db import (
 )
 from dialogue_engine import get_azure_client
 from storage import (
+    copy_briefing_blob,
     delete_briefing_blob,
     delete_document_blob,
     generate_briefing_sas_url,
@@ -63,7 +67,7 @@ def extract_pdf_pages(file_bytes: bytes) -> tuple[str, list[dict], int]:
         full_text = "\n\n".join(full_text_parts)
         return full_text, pages, page_count
     except Exception as err:
-        print(f"[PyMuPDF] Extraction failed, falling back to pypdf: {err}")
+        logger.warning(f"[PyMuPDF] Extraction failed -> falling back to pypdf ({err})")
         reader = PdfReader(io.BytesIO(file_bytes))
         page_count = len(reader.pages)
         pages = []
@@ -457,20 +461,19 @@ def generate_document_briefing(
             )
             if is_rate_limit:
                 wait_time = (attempt_idx + 1) * 3
-                print(
-                    f"[OpenAI] Rate limited (attempt {attempt_idx + 1}/{len(attempts)}). "
-                    f"Backing off for {wait_time}s..."
+                logger.warning(
+                    f"[OpenAI] Rate limited ({attempt_idx + 1}/{len(attempts)}) -> backoff {wait_time}s"
                 )
                 time.sleep(wait_time)
                 continue
-            print(f"[OpenAI] HTTP error: {err}")
+            logger.warning(f"[OpenAI] Briefing HTTP error: {err}")
             break
         except Exception as e:
-            print(f"[OpenAI] Unexpected error generating briefing: {e}")
+            logger.warning(f"[OpenAI] Unexpected briefing error: {e}")
             break
 
     # If all attempts exhausted or rate-limited, synthesize a clean fallback briefing
-    print(f"[FastAPI] Using deterministic briefing fallback for '{title_hint}'")
+    logger.warning(f"[FastAPI] Using deterministic briefing fallback -> {title_hint}")
     return build_fallback_briefing(title_hint, document_text)
 
 
@@ -597,50 +600,44 @@ def clone_document_content(
     filename: str,
     file_hash: str,
     file_size: int | None = None,
+    source_doc: dict | None = None,
 ) -> dict:
     """
-    Instantly clones extracted pages and executive briefing from an existing document
-    to a new client canonical document ID without re-parsing PDF or re-generating LLM tokens.
-    Guarantees the client preserves its requested ID with zero duplicate compute.
+    Instantly clones extracted pages, executive briefing, and briefing audio from an
+    existing document to a new canonical ID without re-parsing PDF, re-calling LLM, or
+    re-synthesizing TTS audio when the source blob already exists.
     """
     now = time.time()
-    source_doc = get_document_cosmos(source_doc_id)
+    if source_doc is None:
+        source_doc = get_document_cosmos(source_doc_id)
     if not source_doc:
         raise ValueError(f"Source document {source_doc_id} not found for cloning.")
 
-    # 1. Initialize target document in 'processing' status
-    target_doc = {
-        "id": target_doc_id,
-        "name": filename or source_doc.get("name", "Document"),
-        "source_type": source_doc.get("source_type", "pdf"),
-        "file_hash": file_hash,
-        "blob_url": source_doc.get("blob_url"),
-        "size": file_size if file_size is not None else source_doc.get("size"),
-        "page_count": source_doc.get("page_count", 1),
-        "status": "processing",
-        "created_at": now,
-        "updated_at": now,
-    }
-    save_document_cosmos(target_doc)
-
     try:
-        # 2. Fetch source pages and save under new target_doc_id
-        source_pages = get_document_pages_cosmos(source_doc_id)
-        pages_to_save = [{"page": p["page"], "text": p.get("text", "")} for p in source_pages]
-        if pages_to_save:
-            save_document_pages_cosmos(target_doc_id, pages_to_save)
+        # 1. Fetch source pages and 1-RU briefing interaction concurrently
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+            pages_future = executor.submit(get_document_pages_cosmos, source_doc_id)
+            briefing_future = executor.submit(get_briefing_interaction_cosmos, source_doc_id)
+            source_pages = pages_future.result()
+            briefing_int = briefing_future.result()
 
-        # 3. Fetch source briefing and create independent briefing interaction for target_doc_id
-        source_interactions = get_document_interactions(source_doc_id)
-        briefing_int = next((i for i in source_interactions if i.get("type") == "briefing"), None)
+        pages_to_save = [{"page": p["page"], "text": p.get("text", "")} for p in source_pages]
+        spoken_script = ""
+        if briefing_int:
+            spoken_script = (
+                briefing_int.get("spoken_briefing")
+                or briefing_int.get("ai_response_text")
+                or ""
+            )
 
         target_briefing = {
             "id": f"int_{target_doc_id}_briefing",
             "document_id": target_doc_id,
             "type": "briefing",
-            "status": "completed",
+            "status": briefing_int.get("status", "completed") if briefing_int else "completed",
             "user_query": None,
-            "ai_response_text": briefing_int.get("ai_response_text", "") if briefing_int else "",
+            "ai_response_text": spoken_script,
+            "spoken_briefing": spoken_script,
             "overview": briefing_int.get("overview", "") if briefing_int else "",
             "key_takeaways": briefing_int.get("key_takeaways", []) if briefing_int else [],
             "definitions": briefing_int.get("definitions", []) if briefing_int else [],
@@ -648,29 +645,63 @@ def clone_document_content(
             "created_at": now,
             "updated_at": now,
         }
-        if target_briefing.get("ai_response_text"):
-            with contextlib.suppress(Exception):
-                audio_bytes = synthesize_briefing_audio(target_briefing["ai_response_text"])
-                upload_briefing_blob(target_doc_id, audio_bytes)
-                target_briefing["audio_url"] = generate_briefing_sas_url(target_doc_id)
-        save_interaction_cosmos(target_briefing)
 
-        # 4. Promote to 'ready'
-        target_doc["page_count"] = len(source_pages) if source_pages else target_doc["page_count"]
-        target_doc["status"] = "ready"
-        target_doc["updated_at"] = time.time()
-        save_document_cosmos(target_doc)
+        target_doc = {
+            "id": target_doc_id,
+            "name": filename or source_doc.get("name", "Document"),
+            "source_type": source_doc.get("source_type", "pdf"),
+            "file_hash": file_hash,
+            "blob_url": source_doc.get("blob_url"),
+            "size": file_size if file_size is not None else source_doc.get("size"),
+            "page_count": len(source_pages) if source_pages else source_doc.get("page_count", 1),
+            "status": "ready",
+            "created_at": now,
+            "updated_at": now,
+        }
+
+        # 2. Copy briefing blob server-side (~40ms) while saving pages in parallel;
+        # fall back to TTS synthesis only if the source blob is missing.
+        def _prepare_briefing_audio() -> str | None:
+            if not spoken_script:
+                return None
+            if briefing_int and briefing_int.get("audio_url") and copy_briefing_blob(
+                source_doc_id, target_doc_id
+            ):
+                return generate_briefing_sas_url(target_doc_id)
+            with contextlib.suppress(Exception):
+                audio_bytes = synthesize_briefing_audio(spoken_script)
+                upload_briefing_blob(target_doc_id, audio_bytes)
+                return generate_briefing_sas_url(target_doc_id)
+            return None
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+            pages_write = (
+                executor.submit(save_document_pages_cosmos, target_doc_id, pages_to_save)
+                if pages_to_save
+                else None
+            )
+            audio_future = executor.submit(_prepare_briefing_audio)
+            audio_url = audio_future.result()
+            if pages_write:
+                pages_write.result()
+
+        if audio_url:
+            target_briefing["audio_url"] = audio_url
+
+        # 3. Persist briefing interaction and ready document metadata concurrently
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+            f_int = executor.submit(save_interaction_cosmos, target_briefing)
+            f_doc = executor.submit(save_document_cosmos, target_doc)
+            f_int.result()
+            f_doc.result()
 
         return {"document": target_doc, "briefing": target_briefing}
     except Exception as e:
-        target_doc["status"] = "failed"
-        target_doc["error"] = str(e)
-        target_doc["updated_at"] = time.time()
         with contextlib.suppress(Exception):
-            save_document_cosmos(target_doc)
             delete_document_pages_cosmos(target_doc_id)
             delete_interactions_cosmos(target_doc_id)
-        raise
+            delete_document_cosmos(target_doc_id)
+        raise RuntimeError(f"Failed cloning duplicate document {target_doc_id}: {e}") from e
 
 
 def get_document(doc_id: str) -> dict | None:
