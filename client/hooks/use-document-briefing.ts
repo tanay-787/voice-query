@@ -286,10 +286,20 @@ export function useDocumentBriefing({
         console.warn(`[BriefingHook] SQLite cache check failed for ${docId}:`, dbErr);
       }
 
-      // 2. If not in cache, start analyzing state
+      // 2. Do not fire a wasted wait=8 server poll against a local temp ID while upload is in-flight
+      if (syncStatus === "syncing") {
+        setStatus("analyzing");
+        return;
+      }
+      if (syncStatus === "error") {
+        setStatus("idle");
+        return;
+      }
+
+      // 3. If not in cache, start analyzing state
       setStatus("analyzing");
 
-      // 3. Poll backend for briefing (supports server-side long polling up to 8s per attempt)
+      // 4. Poll backend for briefing (supports server-side long polling up to 8s per attempt)
       let attempts = 0;
       const maxAttempts = 6;
 
@@ -360,7 +370,7 @@ export function useDocumentBriefing({
       isCancelled = true;
       stopAudio();
     };
-  }, [docId, autoPlay, stopAudio, playWithUrl, refreshBriefingAudioUrl]);
+  }, [docId, syncStatus, autoPlay, stopAudio, playWithUrl, refreshBriefingAudioUrl]);
 
   return {
     status,
