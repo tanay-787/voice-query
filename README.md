@@ -1,82 +1,120 @@
 # VoiceQuery
 
-**Intelligent voice-powered document interaction platform** that enables users to ask natural language questions about documents through conversational AI.
+VoiceQuery is an early-stage, voice-first document companion. Import a PDF, listen to a short briefing, ask spoken follow-up questions, and navigate to the pages cited in answers.
 
-## Overview
+> **Development status:** VoiceQuery is actively being built. Features, APIs, and setup details may change; this is not yet a production-ready release.
 
-VoiceQuery is a cross-platform mobile application engineered to provide seamless voice-based document analysis and retrieval. Users upload documents, then interact with them using voice commands and natural language queries. The system transcribes speech, processes queries against document context, and delivers synthesized responses—all within a single integrated workflow.
+## What works today
 
-## Technical Architecture
+- Import PDFs into the mobile app and keep a local copy in the app's documents directory.
+- Read PDFs in the document canvas, with recent documents and page progress stored locally.
+- Upload and process PDFs on the backend, extract page text, and generate an executive briefing with spoken audio.
+- Ask questions by voice over a real-time WebSocket session. Answers are grounded in extracted document text, spoken aloud, and can navigate the PDF to a cited page.
+- Ingest a public web page through a backend endpoint. URL ingestion is not currently exposed in the mobile UI.
 
-### Frontend & UI
-- **Framework**: React Native via Expo
-- **Styling**: Uniwind + HeroUI Native (Tailwind CSS for React Native with HeroUI component library)
-- **Routing**: Expo Router (file-based routing)
-- **State Management**: React Hooks with custom context providers
-- **Language**: TypeScript
+The client currently focuses on the PDF workflow. Web builds can be started for development, but native PDF and audio functionality is intended for iOS and Android and web feature parity is not established.
 
-### Core Components
-- `VoiceInterface` - Central voice interaction UI with real-time state feedback (listening, processing, answering)
-- `ChatMessageList` - Message history display with role-based rendering
-- `DocumentUploadBottomSheet` - Document ingestion modal interface
-- `DocumentDetailsPopover` - Metadata and document management controls
+## How it is put together
 
-### AI & Language Processing
-- **LLM Engine**: Ministral-3B (via Azure-Inference-SDK and GitHub Models API)
-- **Document Summarization**: Google Gemini API for PDF content analysis and structured extraction
-- **URL Processing**: URL-to-Markdown converter for web page content ingestion
-- **Speech Recognition**: Native Expo Speech API
-- **Text-to-Speech**: Expo Speech with on-device voice synthesis
+```text
+Expo mobile client
+  |-- PDF reader, local document library, and SQLite persistence
+  |-- REST API for document upload and briefing retrieval
+  `-- WebSocket PCM audio + JSON control events
+          |
+FastAPI backend
+  |-- PDF/text extraction and document-grounded dialogue
+  |-- Pipecat voice pipeline (VAD -> speech recognition -> LLM -> speech synthesis)
+  `-- Azure Blob Storage, Cosmos DB, Azure AI Foundry, and Azure Speech
+```
 
-### Data Management
-- **Document Context Provider**: Manages uploaded document state, metadata, and retrieval
-- **Message Persistence**: SQLite (expo-sqlite) for conversation history and document metadata
-- **Document Processor**: Orchestrates PDF upload, URL ingestion, and context extraction
+The client is built with React Native, Expo SDK 57, TypeScript, Expo Router, Zustand, Expo SQLite, and `expo-audio`. The Python backend uses FastAPI and Pipecat. It uses Azure AI Foundry for briefing and question-answer generation, Azure Speech for speech recognition and synthesis, Azure Blob Storage for PDF/briefing audio files, and Azure Cosmos DB for document metadata, extracted pages, and interactions. PDF text extraction uses PyMuPDF with a `pypdf` fallback.
 
-## Platform Support
+## Repository layout
 
-- **iOS** - Native deployment via Expo
-- **Android** - Native deployment via Expo
+| Path | Purpose |
+| --- | --- |
+| `client/` | Expo mobile app, PDF canvas, voice session, and local persistence |
+| `server/` | FastAPI API and real-time voice/document processing |
+| `docs/architecture/` | Voice pipeline and interaction architecture notes |
+| `product/` | Product hypothesis, research, and planning documents |
 
-## Deployment Strategy
+## Run locally
 
-VoiceQuery utilizes Expo's managed workflow for efficient cross-platform distribution:
+### Prerequisites
 
-1. **iOS**: Native compilation to .ipa via Expo Cloud Build or local `eas build`
-2. **Android**: Native compilation to .apk/.aab via Expo Cloud Build or local `eas build`
-3. **Distribution**: App Store (iOS) and Play Store (Android) via standard app store submission processes
+- Node.js 22 and pnpm 9
+- Python 3.13 or newer and [uv](https://docs.astral.sh/uv/)
+- For native development: the iOS or Android toolchain required by Expo
+- Azure AI Foundry, Azure Speech, Azure Blob Storage, and Azure Cosmos DB resources for backend features that call those services
 
-### Build & Configuration
-- `app.config.js` - Centralized app configuration and metadata
-- `metro.config.js` - Metro bundler configuration for React Native optimization
-- Environment variables managed via `.env.local` for service credentials (Azure Speech API keys)
+Install the JavaScript workspace dependencies and sync the Python environment:
 
-## Dependencies
+```sh
+pnpm install
+uv sync --directory server
+```
 
-### Key Libraries
-- `expo` - Managed React Native framework
-- `react-native` - Core cross-platform mobile framework
-- `expo-router` - File-based navigation
-- `expo-sqlite` - Local database access
-- `uniwind` - React Native Tailwind CSS integration
-- `@expo/vector-icons` - Icon library (Ionicons)
-- Azure SDKs - Speech recognition and synthesis
+Configure the backend:
 
-### Development
-- TypeScript for type safety
-- ESLint for code quality
-- PostCSS for styling compilation
+```sh
+cp server/.env.example server/.env
+```
 
-## Feature Set
+Edit `server/.env` with your Azure credentials and resource names. The example uses `PORT=5000`, while the client's automatic local development URLs use port `5001`. Set the backend `PORT=5001`, or set `EXPO_PUBLIC_API_URL` in the client environment to the backend's reachable HTTP URL, including its port. For a physical device, that URL must use an address reachable on the device's network.
 
-- **Voice-Powered Q&A**: Ask questions about documents using natural speech
-- **Real-time Transcription**: Live speech-to-text feedback
-- **Intelligent Responses**: LLM-driven document analysis with synthesized audio output
-- **Chat History**: Persistent conversation tracking with document association
-- **Multi-Document Support**: Upload and switch between different documents
-- **Document Metadata**: View and manage document information
-- **Error Handling**: Graceful error states with user notifications
+Start the backend and Expo development server together:
 
-## Delivery & Support
+```sh
+pnpm dev
+```
 
-VoiceQuery is delivered as a compiled native application through platform-specific app stores. Ongoing updates are distributed through standard app store update mechanisms. Technical support and feature requests are handled through designated support channels.
+Or start them separately:
+
+```sh
+pnpm server:dev
+pnpm client:start
+```
+
+The Expo client uses native modules for PDF display and audio streaming, so use a compatible development build rather than relying on Expo Go for the full experience. The `client/` directory also provides `pnpm client:android` and `pnpm client:ios` for native runs when the platform toolchain is installed.
+
+## Configuration
+
+Backend settings are read from `server/.env` (see [`server/.env.example`](server/.env.example)):
+
+| Variable | Purpose |
+| --- | --- |
+| `AZURE_AI_ENDPOINT`, `AZURE_AI_KEY`, `AZURE_AI_MODEL` | Azure AI Foundry endpoint, key, and model |
+| `AZURE_SPEECH_KEY`, `AZURE_SPEECH_REGION` | Speech recognition and speech synthesis |
+| `AZURE_STORAGE_CONNECTION_STRING`, `AZURE_STORAGE_CONTAINER` | PDF and briefing-audio storage |
+| `AZURE_COSMOS_ENDPOINT`, `AZURE_COSMOS_KEY`, `AZURE_COSMOS_DATABASE` | Cosmos DB connection and database |
+| `AZURE_COSMOS_CONTAINER`, `AZURE_COSMOS_CONTAINER_PAGES`, `AZURE_COSMOS_CONTAINER_INTERACTIONS` | Cosmos DB containers |
+| `PORT`, `DEBUG` | Backend listen port and development reload behavior |
+
+The client reads `EXPO_PUBLIC_API_URL` to override its automatically selected backend URL. Do not put secrets in `EXPO_PUBLIC_*` variables; values with that prefix are included in the client bundle.
+
+## Backend endpoints
+
+- `GET /api/health` — service health
+- `POST /api/documents/upload` — upload and index a PDF
+- `POST /api/documents/url` — ingest a public web page (backend only)
+- `GET /api/documents/{id}/briefing` — retrieve or wait for a generated briefing
+- `GET /api/documents/{id}`, `/pages`, `/interactions`, `/download-url`; `DELETE /api/documents/{id}` — document data and lifecycle
+- `POST /api/chat` and `POST /api/chat/stream` — HTTP question-answering endpoints
+- `WS /ws/session/{id}?page={page}` — real-time voice conversation
+
+The mobile app currently uses the PDF upload and briefing REST endpoints and the voice-session WebSocket.
+
+## Development checks
+
+```sh
+pnpm client:lint
+pnpm --filter @voice-query/client exec tsc --noEmit
+uv run --directory server ruff check .
+```
+
+For changes to audio streaming or turn-taking, read [`docs/architecture/voice-pipeline.md`](docs/architecture/voice-pipeline.md); it documents the WebSocket frames and important iOS audio-session behavior.
+
+## Data handling
+
+Imported PDFs are copied into the app's local documents directory, and document metadata, reading progress, and cached briefings are stored in SQLite. When a PDF is synced, the backend stores the PDF in Azure Blob Storage and extracted text and related records in Cosmos DB; Azure AI and Speech services process document content and audio. Configure these services for your own development environment and do not upload documents you are not authorized to process.
