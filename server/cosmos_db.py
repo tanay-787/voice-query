@@ -161,7 +161,7 @@ def delete_document_cosmos(doc_id: str) -> bool:
     except exceptions.CosmosResourceNotFoundError:
         return False
     except Exception as e:
-        print(f"[CosmosDB] Failed to delete document {doc_id}: {e}")
+        print(f"[Cosmos DB] Failed to delete document {doc_id}: {e}")
         return False
 
 
@@ -230,7 +230,7 @@ def get_document_pages_cosmos(
     except exceptions.CosmosResourceNotFoundError:
         pass
     except Exception as e:
-        print(f"[CosmosDB] Point read bundle failed, falling back to query: {e}")
+        print(f"[Cosmos DB] Point read bundle failed, falling back to query: {e}")
 
     # 2. Fallback to legacy intra-partition query
     try:
@@ -268,7 +268,7 @@ def get_document_pages_cosmos(
         _pages_cache[doc_id] = items
         return items
     except Exception as e:
-        print(f"[CosmosDB] Query failed for pages of doc {doc_id}: {e}")
+        print(f"[Cosmos DB] Query failed for pages of doc {doc_id}: {e}")
         return []
 
 
@@ -294,7 +294,7 @@ def delete_document_pages_cosmos(doc_id: str) -> int:
             container.delete_item(item=p["id"], partition_key=doc_id)
             return 1
         except Exception as e:
-            print(f"[CosmosDB] Failed to delete page item {p['id']}: {e}")
+            print(f"[Cosmos DB] Failed to delete page item {p['id']}: {e}")
             return 0
 
     if len(pages) <= 2:
@@ -377,7 +377,7 @@ def delete_interactions_cosmos(doc_id: str) -> int:
             container.delete_item(item=item["id"], partition_key=doc_id)
             return 1
         except Exception as e:
-            print(f"[CosmosDB] Failed to delete interaction item {item['id']}: {e}")
+            print(f"[Cosmos DB] Failed to delete interaction item {item['id']}: {e}")
             return 0
 
     if len(items) <= 2:
