@@ -31,6 +31,7 @@ from pipecat.frames.frames import (
     InputTransportMessageFrame,
     InterruptionFrame,
     LLMFullResponseEndFrame,
+    LLMUpdateSettingsFrame,
     OutputTransportMessageFrame,
     TTSStartedFrame,
 )
@@ -60,6 +61,14 @@ from citation_splitter import CitationSplitterProcessor
 from cosmos_db import get_document_cosmos, save_interaction_cosmos
 from dialogue_engine import SPEECH_SYSTEM_PROMPT, retrieve_relevant_document_text
 from serializer import VoiceQueryFrameSerializer
+
+
+def _preview(text: str, limit: int = 90) -> str:
+    """Collapse whitespace to a single line and truncate for clean terminal logs."""
+    cleaned = " ".join(text.split())
+    if len(cleaned) <= limit:
+        return cleaned
+    return f"{cleaned[: limit - 3].rstrip()}..."
 
 
 class LineRateFastAPIWebsocketOutputTransport(FastAPIWebsocketOutputTransport):
@@ -101,7 +110,7 @@ class ControlMessageProcessor(FrameProcessor):
                         await self._on_page_change(page)
                     return
                 if msg_type == "INTERRUPT":
-                    logger.info("[VoiceSession] Client requested interruption.")
+                    logger.info("[Pipecat] Turn control -> INTERRUPT")
                     await self.broadcast_interruption()
                     return
 
@@ -116,10 +125,11 @@ class SpeechBoundaryNotifier(FrameProcessor):
     (or if an in-flight processing turn aborts via ErrorFrame before speech begins).
     """
 
-    def __init__(self):
+    def __init__(self, get_turn_start: Callable[[], float | None] | None = None):
         super().__init__()
         self._is_turn_speaking = False
         self._is_turn_processing = False
+        self._get_turn_start = get_turn_start
 
     def mark_turn_processing(self):
         self._is_turn_processing = True
@@ -130,7 +140,13 @@ class SpeechBoundaryNotifier(FrameProcessor):
         if isinstance(frame, TTSStartedFrame):
             if not self._is_turn_speaking:
                 self._is_turn_speaking = True
-                logger.info("[VoiceSession] Assistant turn started -> notifying mobile client.")
+                turn_start = self._get_turn_start() if self._get_turn_start else None
+                ttfa_suffix = (
+                    f" ({time.perf_counter() - turn_start:.2f}s)"
+                    if turn_start is not None
+                    else ""
+                )
+                logger.info(f"[Azure TTS] Jenny speaking{ttfa_suffix} -> BOT_STARTED_SPEAKING")
                 await self.push_frame(
                     OutputTransportMessageFrame(message={"type": "BOT_STARTED_SPEAKING"}),
                     direction,
@@ -140,7 +156,7 @@ class SpeechBoundaryNotifier(FrameProcessor):
         ):
             self._is_turn_speaking = False
             self._is_turn_processing = False
-            logger.info("[VoiceSession] Assistant turn completed -> notifying mobile client.")
+            logger.info("[Pipecat] Turn complete -> BOT_STOPPED_SPEAKING")
             await self.push_frame(
                 OutputTransportMessageFrame(message={"type": "BOT_STOPPED_SPEAKING"}),
                 direction,
@@ -152,7 +168,7 @@ class SpeechBoundaryNotifier(FrameProcessor):
             self._is_turn_speaking = False
             self._is_turn_processing = False
             logger.info(
-                f"[VoiceSession] Assistant turn cancelled/interrupted ({type(frame).__name__})."
+                f"[Pipecat] Turn interrupted -> {type(frame).__name__}"
             )
             if isinstance(frame, ErrorFrame) and was_processing_only:
                 await self.push_frame(
@@ -174,7 +190,7 @@ async def run_voice_session(websocket: WebSocket, doc_id: str, initial_page: int
     # 1. Fetch document context from Cosmos DB (non-blocking threadpool read)
     doc = await asyncio.to_thread(get_document_cosmos, doc_id)
     if not doc:
-        logger.warning(f"[VoiceSession] Document {doc_id} not found in Cosmos DB.")
+        logger.warning(f"[Cosmos DB] Document {doc_id} not found")
         with contextlib.suppress(Exception):
             await websocket.send_text(
                 json.dumps({"type": "ERROR", "message": f"Document {doc_id} not found"})
@@ -187,7 +203,7 @@ async def run_voice_session(websocket: WebSocket, doc_id: str, initial_page: int
     current_reading_page = max(1, min(initial_page, page_count))
     structure_index = doc.get("structure_index", f"Pages 1 to {page_count}")
 
-    logger.info(f"[VoiceSession] Connected: doc_id={doc_id}, title='{title}', pages={page_count}")
+    logger.info(f'[Pipecat] Connected ({page_count}p, page {current_reading_page}): "{title}"')
 
     # 2. Build initial RAG context (non-blocking) & VAD analyzer
     doc_text = await asyncio.to_thread(
@@ -204,18 +220,23 @@ async def run_voice_session(websocket: WebSocket, doc_id: str, initial_page: int
     )
 
     vad = SileroVADAnalyzer()
-    context = LLMContext(messages=[{"role": "system", "content": system_content}])
+    context = LLMContext(messages=[])
     context_aggregator = LLMContextAggregatorPair(
         context,
         user_params=LLMUserAggregatorParams(vad_analyzer=vad),
     )
 
+    control_processor: ControlMessageProcessor
+
     # Dynamic reading position sync from client (non-blocking)
     async def update_reading_page(new_page: int):
         nonlocal current_reading_page
-        current_reading_page = max(1, min(new_page, page_count))
+        clamped_page = max(1, min(new_page, page_count))
+        if clamped_page == current_reading_page:
+            return
+        current_reading_page = clamped_page
         logger.info(
-            f"[VoiceSession] Reading position synced to Page {current_reading_page}/{page_count}"
+            f"[Pipecat] Context synced: Page {current_reading_page}/{page_count}"
         )
         new_doc_text = await asyncio.to_thread(
             retrieve_relevant_document_text, doc_id, page_count, current_reading_page
@@ -229,12 +250,12 @@ async def run_voice_session(websocket: WebSocket, doc_id: str, initial_page: int
             structure_index=structure_index,
             document_text=new_doc_text,
         )
-        if (
-            context.messages
-            and isinstance(context.messages[0], dict)
-            and context.messages[0].get("role") == "system"
-        ):
-            context.messages[0]["content"] = new_system_content
+        await control_processor.push_frame(
+            LLMUpdateSettingsFrame(
+                delta=OpenAILLMService.Settings(system_instruction=new_system_content)
+            ),
+            FrameDirection.DOWNSTREAM,
+        )
 
     control_processor = ControlMessageProcessor(on_page_change=update_reading_page)
 
@@ -265,6 +286,7 @@ async def run_voice_session(websocket: WebSocket, doc_id: str, initial_page: int
         base_url=config.AZURE_AI_ENDPOINT,
         settings=OpenAILLMService.Settings(
             model=config.AZURE_AI_MODEL,
+            system_instruction=system_content,
             max_tokens=180,
             temperature=0.3,
         ),
@@ -274,7 +296,10 @@ async def run_voice_session(websocket: WebSocket, doc_id: str, initial_page: int
         api_key=config.AZURE_SPEECH_KEY,
         region=config.AZURE_SPEECH_REGION,
         sample_rate=16000,
-        settings=AzureTTSService.Settings(voice="en-US-JennyNeural"),
+        settings=AzureTTSService.Settings(
+            voice="en-US-JennyNeural",
+            style="chat",
+        ),
     )
 
     # 5. Citation splitter with out-of-band JSON dispatch to client
@@ -283,9 +308,7 @@ async def run_voice_session(websocket: WebSocket, doc_id: str, initial_page: int
     async def on_citation_detected(page_num: int):
         nonlocal last_cited_page
         last_cited_page = page_num
-        logger.info(
-            f"[VoiceSession] Citation detected: Page {page_num} -> navigating client viewer."
-        )
+        logger.info(f"[Pipecat] Citation [page{page_num}] -> NAVIGATE_PAGE")
 
     citation_splitter = CitationSplitterProcessor(on_citation=on_citation_detected)
 
@@ -296,7 +319,6 @@ async def run_voice_session(websocket: WebSocket, doc_id: str, initial_page: int
     async def on_completion(agg, completion: str, completed: bool):
         if not completed or not completion.strip():
             return
-        logger.info(f"[VoiceSession] Turn completed. Persisting interaction for {doc_id}...")
         try:
             # Fallback primary page detection from full completion
             page_match = re.search(
@@ -336,29 +358,32 @@ async def run_voice_session(websocket: WebSocket, doc_id: str, initial_page: int
             }
             # Persist interaction to Cosmos DB asynchronously without blocking event loop
             await asyncio.to_thread(save_interaction_cosmos, record)
+            logger.info(f'[Cosmos DB] Saved [page{primary_page}]: "{_preview(clean_text, 56)}"')
         except Exception as err:
-            logger.error(f"[VoiceSession] Failed to persist interaction: {err}")
+            logger.error(f"[Cosmos DB] Failed to persist interaction: {err}")
 
     # 7. Conversational history pruner to keep context window lean and fast
     @context_aggregator.assistant().event_handler("on_assistant_turn_stopped")
     async def on_assistant_turn_stopped(agg, message):
         # Prune conversation history to prevent unbounded token accumulation.
-        # Preserve system prompt at messages[0] and keep the last 6 messages (3 conversational turns).
-        if len(context.messages) > 7:
-            system_msg = context.messages[0]
-            recent_msgs = context.messages[-6:]
-            context.set_messages([system_msg, *recent_msgs])
-            logger.info(
-                f"[VoiceSession] Pruned context history: kept system prompt + last {len(recent_msgs)} messages."
-            )
+        # System prompt lives on LLMSettings, so keep only the last 6 messages (3 conversational turns).
+        if len(context.messages) > 6:
+            context.set_messages(list(context.messages[-6:]))
+            logger.info("[Pipecat] Pruned context history (kept last 6 messages)")
 
     # 8. Assemble Pipeline
-    speech_notifier = SpeechBoundaryNotifier()
+    turn_start_ts: float | None = None
+    speech_notifier = SpeechBoundaryNotifier(get_turn_start=lambda: turn_start_ts)
 
     @context_aggregator.user().event_handler("on_user_turn_message_added")
     async def on_user_turn_message_added(agg, message):
+        nonlocal turn_start_ts
+        turn_start_ts = time.perf_counter()
         speech_notifier.mark_turn_processing()
-        logger.info("[VoiceSession] User turn committed -> notifying mobile client (BOT_PROCESSING).")
+        user_text = getattr(message, "content", "") or ""
+        if user_text:
+            logger.info(f'[Azure STT] Transcribed: "{_preview(user_text, 100)}"')
+        logger.info(f"[OpenAI] Generating ({config.AZURE_AI_MODEL}) -> BOT_PROCESSING")
         await transport.output().send_message(
             OutputTransportMessageFrame(message={"type": "BOT_PROCESSING"})
         )
@@ -381,6 +406,7 @@ async def run_voice_session(websocket: WebSocket, doc_id: str, initial_page: int
 
     worker = PipelineWorker(
         pipeline,
+        enable_rtvi=False,
         params=PipelineParams(audio_in_sample_rate=16000, audio_out_sample_rate=16000),
     )
 
@@ -390,7 +416,7 @@ async def run_voice_session(websocket: WebSocket, doc_id: str, initial_page: int
     # 9. Clean transport disconnect listener to immediately stop runner and release resources
     @transport.event_handler("on_client_disconnected")
     async def on_client_disconnected(trans, ws):
-        logger.info(f"[VoiceSession] Client disconnected for doc_id={doc_id} -> stopping pipeline runner.")
+        logger.info("[Pipecat] Client disconnected -> STOP_PIPELINE")
         await runner.cancel(reason="client disconnected")
 
     # Send initial session ready event to client
@@ -409,11 +435,11 @@ async def run_voice_session(websocket: WebSocket, doc_id: str, initial_page: int
     try:
         await runner.run()
     except asyncio.CancelledError:
-        logger.info(f"[VoiceSession] Session runner cancelled for doc_id={doc_id}")
+        logger.info("[Pipecat] Session runner -> CANCELLED")
     except Exception as e:
-        logger.error(f"[VoiceSession] Pipeline execution error: {e}")
+        logger.error(f"[Pipecat] Pipeline execution error: {e}")
     finally:
-        logger.info(f"[VoiceSession] Session ended for doc_id={doc_id}")
+        logger.info(f"[Pipecat] Session ended: {doc_id}")
         with contextlib.suppress(Exception):
             await runner.cancel(reason="session ended")
         if websocket.client_state == WebSocketState.CONNECTED:
