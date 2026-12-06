@@ -57,7 +57,7 @@ def extract_pdf_pages(file_bytes: bytes) -> tuple[str, list[dict], int]:
         pages = []
         full_text_parts = []
 
-        for i, page in enumerate(doc):
+        for i, page in enumerate(doc.pages()):
             page_num = i + 1
             # sort=True tells PyMuPDF to analyze block layout and preserve column reading order
             text = page.get_text("text", sort=True) or ""
@@ -548,11 +548,13 @@ def synthesize_briefing_audio(text: str) -> bytes:
         "User-Agent": "VoiceQuery",
     }
     ssml = (
-        f"<speak version='1.0' xml:lang='en-US'>"
-        f"<voice xml:lang='en-US' xml:gender='Female' name='en-US-JennyNeural'>"
-        f"{safe_text}"
-        f"</voice>"
-        f"</speak>"
+        "<speak version='1.0' xml:lang='en-US' "
+        "xmlns='http://www.w3.org/2001/10/synthesis' "
+        "xmlns:mstts='http://www.w3.org/2001/mstts'>"
+        "<voice xml:lang='en-US' xml:gender='Female' name='en-US-JennyNeural'>"
+        f"<mstts:express-as style='chat'>{safe_text}</mstts:express-as>"
+        "</voice>"
+        "</speak>"
     )
 
     with httpx.Client(timeout=30.0) as client:
