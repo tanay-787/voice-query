@@ -5,6 +5,7 @@
   "description": "VoiceQuery Intelligence Server powered by Azure AI Foundry and Cosmos DB",
   "scripts": {
     "dev": "uv run python app.py",
+    "demo": "RELOAD=false uv run python app.py",
     "start": "uv run python app.py"
   }
 }
